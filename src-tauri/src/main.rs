@@ -1,0 +1,530 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod batches;
+mod dataset;
+mod driver;
+mod export;
+#[cfg(test)]
+mod live_tests;
+mod metadata;
+mod model;
+mod query;
+mod row_edit;
+mod session;
+mod store;
+
+use std::{io::Read, path::PathBuf, sync::Mutex};
+use tauri::{Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use dataset::{Relation, TablePage};
+use export::{ExportResult, ExportTarget};
+use model::{CatalogRequest, ConnectionDraft, PublicProfile, Result, Settings};
+use session::{limited, lock, Session, Sessions, TaskRegistry};
+use store::{password, Store};
+
+struct Workspace {
+    store: Mutex<Store>,
+    sessions: Sessions,
+    tasks: TaskRegistry,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Bootstrap {
+    profiles: Vec<PublicProfile>,
+    settings: Settings,
+    portable: bool,
+    online_ids: Vec<Uuid>,
+}
+
+#[tauri::command]
+fn load_workspace(state: State<Workspace>) -> Bootstrap {
+    let store = lock(&state.store);
+    Bootstrap {
+        profiles: store.profiles(),
+        settings: store.settings(),
+        portable: portable_folder().is_some(),
+        online_ids: state.sessions.online_ids(),
+    }
+}
+
+#[tauri::command]
+async fn save_profile(
+    state: State<'_, Workspace>,
+    draft: ConnectionDraft,
+) -> Result<PublicProfile> {
+    let edit = draft.id;
+    let mut store = lock(&state.store);
+    let saved = store.save(draft)?;
+    if let Some(id) = edit {
+        state.sessions.close(id);
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn copy_profile(state: State<'_, Workspace>, id: Uuid) -> Result<PublicProfile> {
+    lock(&state.store).duplicate(id)
+}
+
+#[tauri::command]
+async fn remove_profile(state: State<'_, Workspace>, id: Uuid) -> Result<()> {
+    let mut store = lock(&state.store);
+    store.remove(id)?;
+    state.sessions.close(id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn reorder_profiles(
+    state: State<'_, Workspace>,
+    order: Vec<Uuid>,
+    moved: Uuid,
+    group: String,
+) -> Result<Vec<PublicProfile>> {
+    let mut store = lock(&state.store);
+    store.reorder(order, moved, group)?;
+    Ok(store.profiles())
+}
+
+#[tauri::command]
+async fn save_settings(state: State<'_, Workspace>, settings: Settings) -> Result<Settings> {
+    lock(&state.store).set_settings(settings)
+}
+
+#[tauri::command]
+async fn test_connection(
+    state: State<'_, Workspace>,
+    request_id: Uuid,
+    mut draft: ConnectionDraft,
+) -> Result<()> {
+    let task = state.tasks.start(request_id)?;
+    draft.config.validate()?;
+    let credentials = {
+        let store = lock(&state.store);
+        let profile = draft.id.map(|id| store.profile(id)).transpose()?;
+        password(profile, draft.password)?
+    };
+    let seconds = draft.config.timeout_seconds;
+    limited(
+        &task.cancel,
+        seconds,
+        Session::open(draft.config, credentials),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_connection(
+    state: State<'_, Workspace>,
+    request_id: Uuid,
+    id: Uuid,
+    input: Option<Zeroizing<String>>,
+) -> Result<()> {
+    let task = state.tasks.start(request_id)?;
+    let (config, secret) = {
+        let store = lock(&state.store);
+        let profile = store.profile(id)?;
+        let secret = password(Some(profile), input)?;
+        state.sessions.begin(id, request_id, &task.cancel)?;
+        (profile.config.clone(), secret)
+    };
+    let seconds = config.timeout_seconds;
+    let result = limited(&task.cancel, seconds, Session::open(config, secret)).await;
+    state.sessions.complete(id, request_id, result)
+}
+
+#[tauri::command]
+fn cancel_request(state: State<Workspace>, request_id: Uuid) {
+    state.tasks.cancel(request_id);
+}
+
+#[tauri::command]
+fn close_connection(state: State<Workspace>, id: Uuid) {
+    state.sessions.close(id);
+}
+
+#[tauri::command]
+async fn load_catalog(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    request: CatalogRequest,
+) -> Result<Vec<String>> {
+    state.sessions.ready(id)?.catalog(request).await
+}
+
+#[tauri::command]
+async fn load_table_page(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    table: Relation,
+    page: u32,
+    size: u16,
+    options: Option<dataset::GridOptions>,
+) -> Result<TablePage> {
+    state
+        .sessions
+        .ready(id)?
+        .grid(&table, page, size, options.as_ref())
+        .await
+}
+
+#[tauri::command]
+async fn save_table_row(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    table: Relation,
+    edit: row_edit::RowEdit,
+) -> Result<()> {
+    state.sessions.ready(id)?.save_row(&table, &edit).await
+}
+
+#[tauri::command]
+async fn load_table_ddl(state: State<'_, Workspace>, id: Uuid, table: Relation) -> Result<String> {
+    state.sessions.ready(id)?.table_ddl(&table).await
+}
+
+#[tauri::command]
+async fn run_query(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    request_id: Uuid,
+    database: String,
+    sql: String,
+) -> Result<query::QueryResult> {
+    let task = state.tasks.start(request_id)?;
+    state
+        .sessions
+        .ready(id)?
+        .query(&database, &sql, &task.cancel)
+        .await
+}
+
+#[tauri::command]
+async fn load_structure(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    table: Relation,
+) -> Result<Vec<dataset::Field>> {
+    state.sessions.ready(id)?.structure(&table).await
+}
+
+#[tauri::command]
+async fn load_query_objects(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    database: String,
+) -> Result<Vec<metadata::QueryObject>> {
+    state.sessions.ready(id)?.query_objects(&database).await
+}
+
+#[tauri::command]
+async fn load_query_columns(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    table: Relation,
+) -> Result<Vec<String>> {
+    state.sessions.ready(id)?.query_columns(&table).await
+}
+
+#[tauri::command]
+async fn delete_table_row(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    table: Relation,
+    key_columns: Vec<String>,
+    key: Vec<String>,
+) -> Result<()> {
+    state
+        .sessions
+        .ready(id)?
+        .delete_row(&table, key_columns, key)
+        .await
+}
+
+#[tauri::command]
+async fn open_sql_file(window: WebviewWindow) -> Result<Option<String>> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("打开 SQL 文件")
+        .add_filter("SQL 脚本", &["sql"])
+        .pick_file(move |path| {
+            let _ = send.send(path);
+        });
+    let storage = |message| model::AppError::new(model::ErrorKind::Storage, message);
+    let Some(file) = receive.await.map_err(|error| storage(error.to_string()))? else {
+        return Ok(None);
+    };
+    let path = file
+        .into_path()
+        .map_err(|error| storage(error.to_string()))?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|error| storage(error.to_string()))?
+        .take((query::MAX_SCRIPT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| storage(error.to_string()))?;
+    if bytes.len() > query::MAX_SCRIPT_BYTES {
+        return Err(dataset::invalid("SQL 文件上限为 8 MiB"));
+    }
+    decode_sql_file(&bytes).map(Some)
+}
+
+fn decode_sql_file(bytes: &[u8]) -> Result<String> {
+    let invalid_encoding = || dataset::invalid("请选择 UTF-8 或带 BOM 的 UTF-16 编码 SQL 文件");
+    let text = match bytes {
+        [first, second, payload @ ..]
+            if (*first, *second) == (0xff, 0xfe) || (*first, *second) == (0xfe, 0xff) =>
+        {
+            if payload.len() % 2 != 0 {
+                return Err(invalid_encoding());
+            }
+            let words = payload
+                .chunks_exact(2)
+                .map(|pair| {
+                    if *first == 0xff {
+                        u16::from_le_bytes([pair[0], pair[1]])
+                    } else {
+                        u16::from_be_bytes([pair[0], pair[1]])
+                    }
+                })
+                .collect::<Vec<_>>();
+            String::from_utf16(&words).map_err(|_| invalid_encoding())?
+        }
+        _ => {
+            let content = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+            std::str::from_utf8(content)
+                .map_err(|_| invalid_encoding())?
+                .to_owned()
+        }
+    };
+    if text.len() > query::MAX_SCRIPT_BYTES || text.contains('\0') {
+        return Err(dataset::invalid("SQL 文件超出大小限制或包含无效字符"));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod sql_file_tests {
+    use super::decode_sql_file;
+
+    #[test]
+    fn accepts_ssms_utf16_and_utf8_scripts() {
+        let sql = "SELECT N'中文';";
+        let utf16 = [0xff, 0xfe]
+            .into_iter()
+            .chain(sql.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect::<Vec<_>>();
+        assert_eq!(decode_sql_file(&utf16).unwrap(), sql);
+        assert_eq!(decode_sql_file(sql.as_bytes()).unwrap(), sql);
+    }
+}
+
+#[tauri::command]
+async fn export_sql(
+    state: State<'_, Workspace>,
+    window: WebviewWindow,
+    id: Uuid,
+    request_id: Uuid,
+    target: ExportTarget,
+) -> Result<Option<ExportResult>> {
+    let task = state.tasks.start(request_id)?;
+    let session = state.sessions.ready(id)?;
+    target.validate(session.engine())?;
+    let title = if target.table.is_some() {
+        "导出表结构和数据"
+    } else {
+        "导出数据库"
+    };
+    let Some(path) = pick_save_file(&window, title, &target.filename(), "SQL 脚本", "sql").await?
+    else {
+        return Ok(None);
+    };
+    session.export(&target, &path, &task.cancel).await.map(Some)
+}
+
+async fn pick_save_file(
+    window: &WebviewWindow,
+    title: &str,
+    filename: &str,
+    format: &str,
+    extension: &str,
+) -> Result<Option<PathBuf>> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title(title)
+        .set_file_name(filename)
+        .add_filter(format, &[extension])
+        .save_file(move |path| {
+            let _ = send.send(path);
+        });
+    receive
+        .await
+        .map_err(export::file_error)?
+        .map(|file| file.into_path().map_err(export::file_error))
+        .transpose()
+}
+
+#[tauri::command]
+async fn export_table_csv(
+    state: State<'_, Workspace>,
+    window: WebviewWindow,
+    id: Uuid,
+    request_id: Uuid,
+    table: Relation,
+    options: dataset::GridOptions,
+) -> Result<Option<ExportResult>> {
+    let task = state.tasks.start(request_id)?;
+    let session = state.sessions.ready(id)?;
+    table.validate(session.engine())?;
+    let filename = ExportTarget {
+        database: table.database.clone(),
+        table: Some(table.clone()),
+    }
+    .filename();
+    let filename = format!("{}.csv", filename.trim_end_matches(".sql"));
+    let Some(path) =
+        pick_save_file(&window, "导出表数据 CSV", &filename, "CSV 文件", "csv").await?
+    else {
+        return Ok(None);
+    };
+    session
+        .export_csv(&table, &options, &path, &task.cancel)
+        .await
+        .map(Some)
+}
+
+#[tauri::command]
+async fn export_query_csv(
+    window: WebviewWindow,
+    columns: Vec<String>,
+    rows: Vec<dataset::TextRow>,
+) -> Result<bool> {
+    let Some(path) = pick_save_file(
+        &window,
+        "导出查询结果 CSV",
+        "DataPilot-query.csv",
+        "CSV 文件",
+        "csv",
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || export::write_result_csv(&path, &columns, &rows))
+        .await
+        .map_err(export::file_error)??;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn save_sql_file(window: WebviewWindow, sql: String) -> Result<bool> {
+    let Some(path) = pick_save_file(
+        &window,
+        "另存为 SQL 文件",
+        "DataPilot-query.sql",
+        "SQL 脚本",
+        "sql",
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || export::save_script(&path, &sql))
+        .await
+        .map_err(export::file_error)??;
+    Ok(true)
+}
+
+fn portable_folder() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let directory = executable.parent()?;
+    directory
+        .join("DataPilot.portable")
+        .is_file()
+        .then(|| directory.join("DataPilot.data"))
+}
+
+#[cfg(windows)]
+fn show_startup_error(error: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let title: Vec<u16> = "DataPilot 启动失败\0".encode_utf16().collect();
+    let message: Vec<u16> = format!(
+        "{error}\n\n请检查应用数据目录的访问权限和 Microsoft Edge WebView2 Runtime 是否已安装。\0"
+    )
+    .encode_utf16()
+    .collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
+fn main() {
+    let result = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let folder = match portable_folder() {
+                Some(folder) => folder,
+                None => app.path().app_local_data_dir()?,
+            };
+            let store =
+                Store::open(folder).map_err(|error| std::io::Error::other(error.message))?;
+            app.manage(Workspace {
+                store: Mutex::new(store),
+                sessions: Sessions::default(),
+                tasks: TaskRegistry::default(),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            load_workspace,
+            save_profile,
+            copy_profile,
+            remove_profile,
+            reorder_profiles,
+            save_settings,
+            test_connection,
+            open_connection,
+            cancel_request,
+            close_connection,
+            load_catalog,
+            load_table_page,
+            run_query,
+            load_structure,
+            load_query_objects,
+            load_query_columns,
+            delete_table_row,
+            save_table_row,
+            load_table_ddl,
+            export_table_csv,
+            export_query_csv,
+            save_sql_file,
+            open_sql_file,
+            export_sql,
+        ])
+        .run(tauri::generate_context!());
+    if let Err(error) = result {
+        #[cfg(windows)]
+        show_startup_error(&error.to_string());
+        #[cfg(not(windows))]
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}

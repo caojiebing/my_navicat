@@ -1,0 +1,6 @@
+CREATE TABLE IF NOT EXISTS `连接验收` (
+    id INT PRIMARY KEY,
+    description VARCHAR(100)
+);
+INSERT IGNORE INTO `连接验收` VALUES (1, '中文记录');
+CREATE OR REPLACE VIEW `验收视图` AS SELECT * FROM `连接验收`;

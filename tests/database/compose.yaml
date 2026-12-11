@@ -1,0 +1,62 @@
+name: datapilot-lab
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${PILOT_MYSQL_ROOT_PASSWORD:?set a MySQL fixture root password}
+      MYSQL_DATABASE: pilot_lab
+      MYSQL_USER: pilot
+      MYSQL_PASSWORD: ${PILOT_MYSQL_PASSWORD:?set a MySQL fixture password}
+    ports:
+      - "127.0.0.1:13306:3306"
+    volumes:
+      - ./mysql.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u pilot --password=\"$$MYSQL_PASSWORD\" pilot_lab -e 'SELECT 1 FROM `连接验收` LIMIT 1' >/dev/null"]
+      interval: 4s
+      timeout: 4s
+      retries: 25
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: pilot
+      POSTGRES_DB: pilot_lab
+      POSTGRES_PASSWORD: ${PILOT_PG_PASSWORD:?set a PostgreSQL fixture password}
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - ./postgres.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U pilot -d pilot_lab -c 'SELECT 1 FROM \"连接验收\" LIMIT 1' >/dev/null"]
+      interval: 4s
+      timeout: 4s
+      retries: 25
+
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${PILOT_MSSQL_PASSWORD:?set a SQL Server fixture password}
+    ports:
+      - "127.0.0.1:11433:1433"
+    volumes:
+      - ./sqlserver.sql:/tmp/seed.sql:ro
+      - ./mssql.conf:/var/opt/mssql/mssql.conf:ro
+      - ../../.test-runtime/compose-certs/leaf.pem:/tmp/fixture-cert.pem:ro
+      - ../../.test-runtime/compose-certs/leaf-key.pem:/tmp/fixture-key.pem:ro
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        cp /tmp/fixture-cert.pem /var/opt/mssql/lab-cert.pem
+        cp /tmp/fixture-key.pem /var/opt/mssql/lab-key.pem
+        chmod 600 /var/opt/mssql/lab-key.pem
+        exec /opt/mssql/bin/sqlservr
+    healthcheck:
+      test: ["CMD-SHELL", "SQLCMDPASSWORD=\"$$MSSQL_SA_PASSWORD\" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -Q 'SELECT 1' >/dev/null"]
+      interval: 8s
+      timeout: 7s
+      retries: 30

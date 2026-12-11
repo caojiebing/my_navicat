@@ -1,0 +1,13 @@
+node_modules/
+dist/
+coverage/
+.toolchain/
+.test-runtime/
+artifacts/
+src-tauri/target/
+*.portable-data/
+.vite/
+playwright-report/
+test-results/
+.playwright-cli/
+output/playwright/

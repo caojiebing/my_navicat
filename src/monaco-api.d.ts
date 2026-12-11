@@ -1,0 +1,6 @@
+declare module 'monaco-editor/editor/editor.api.js'
+declare module 'monaco-editor/languages/definitions/sql/register.js'
+declare module 'monaco-editor/languages/definitions/mysql/register.js'
+declare module 'monaco-editor/languages/definitions/pgsql/register.js'
+declare module 'monaco-editor/editor/contrib/find/browser/findController.js'
+declare module 'monaco-editor/editor/contrib/suggest/browser/suggestController.js'
