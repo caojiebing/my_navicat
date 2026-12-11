@@ -1,7 +1,10 @@
 <script lang="ts">
+import type { Engine } from '../model'
+
 export interface MenuItem {
   label: string
   icon?: string
+  engine?: Engine
   shortcut?: string
   disabled?: boolean
   divider?: boolean
@@ -11,8 +14,9 @@ export interface MenuItem {
 </script>
 
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import EngineLogo from './EngineLogo.vue'
 
 const props = defineProps<{ items: MenuItem[]; x: number; y: number }>()
 const emit = defineEmits<{ close: [] }>()
@@ -44,9 +48,7 @@ function key(event: KeyboardEvent) {
   }
 }
 
-onMounted(async () => {
-  opener = document.activeElement as HTMLElement
-  document.addEventListener('pointerdown', outside)
+async function positionMenu() {
   await nextTick()
   const bounds = el.value?.getBoundingClientRect()
   if (bounds) {
@@ -55,8 +57,17 @@ onMounted(async () => {
       top: Math.max(4, Math.min(props.y, window.innerHeight - bounds.height - 4)) + 'px',
     }
   }
-  buttons()[0]?.focus()
+  if (!el.value?.contains(document.activeElement) || document.activeElement === el.value) {
+    (buttons()[0] ?? el.value)?.focus()
+  }
+}
+
+onMounted(() => {
+  opener = document.activeElement as HTMLElement
+  document.addEventListener('pointerdown', outside)
+  void positionMenu()
 })
+watch(() => props.items, positionMenu)
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', outside)
@@ -70,11 +81,11 @@ function run(item: MenuItem) {
 </script>
 
 <template>
-  <div ref="el" role="menu" class="action-menu" :style="position" @keydown="key">
+  <div ref="el" role="menu" tabindex="-1" class="action-menu" :style="position" @keydown="key">
     <template v-for="(item, index) in items" :key="index">
       <div v-if="item.divider" class="menu-divider" role="separator"></div>
-      <button role="menuitem" type="button" :disabled="item.disabled" :class="{ 'error-text': item.danger }" @click="run(item)">
-        <span class="menu-icon"><AppIcon v-if="item.icon" :name="item.icon" /></span>
+      <button role="menuitem" type="button" :disabled="item.disabled" :class="{ danger: item.danger }" @click="run(item)">
+        <span><EngineLogo v-if="item.engine" :engine="item.engine" size="compact" /><AppIcon v-else-if="item.icon" :name="item.icon" /></span>
         <span>{{ item.label }}</span><span v-if="item.shortcut" class="shortcut">{{ item.shortcut }}</span>
       </button>
     </template>

@@ -201,10 +201,10 @@ export function createSqlSuggestions() {
       if (context.qualifier.length) return fieldItems.length ? fieldItems : relations(scope, context.qualifier)
       return [
         ...fieldItems,
-        ...(context.empty && !context.quote ? sqlTemplates(scope.engine) : []),
         ...(!context.quote ? [...keywords, ...dialect[scope.engine].keywords].map(name => item('keyword', name, name, 'SQL 关键字')) : []),
         ...(!context.quote ? [...functions, ...dialect[scope.engine].functions].map(name =>
           item('function', name, name + '(\${1:表达式})', 'SQL 函数')) : []),
+        ...(context.empty && !context.quote ? sqlTemplates(scope.engine) : []),
         ...(context.empty ? databaseNames(scope) : []),
       ]
     },

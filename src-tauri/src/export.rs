@@ -2,6 +2,7 @@ use std::{
     fmt::Write as _,
     io::{BufWriter, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,29 @@ pub struct ExportResult {
     pub rows: u64,
 }
 
+#[derive(Serialize)]
+#[serde(
+    tag = "phase",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ExportProgress {
+    Preparing,
+    Writing {
+        completed_tables: usize,
+        total_tables: usize,
+        table: String,
+        rows: u64,
+    },
+    Finishing,
+}
+
+#[derive(Clone, Copy)]
+enum FileMode {
+    New,
+    Replace,
+}
+
 pub fn file_error(error: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Storage, error.to_string())
 }
@@ -70,32 +94,63 @@ fn line(writer: &mut impl Write, sql: &str) -> Result<()> {
     writeln!(writer, "{sql}").map_err(file_error)
 }
 
-fn output_file(destination: &Path) -> Result<BufWriter<tempfile::NamedTempFile>> {
+fn output_file(destination: &Path, mode: FileMode) -> Result<BufWriter<tempfile::NamedTempFile>> {
     let folder = destination
         .parent()
         .ok_or_else(|| invalid("请选择有效的保存目录"))?;
-    if destination.exists() {
+    if matches!(mode, FileMode::New) && destination.exists() {
         return Err(invalid("目标文件已存在，请选择新文件名"));
     }
     let temp = tempfile::NamedTempFile::new_in(folder).map_err(file_error)?;
     Ok(BufWriter::with_capacity(128 * 1024, temp))
 }
 
-fn finish_file(mut writer: BufWriter<tempfile::NamedTempFile>, destination: &Path) -> Result<()> {
+fn finish_file(
+    mut writer: BufWriter<tempfile::NamedTempFile>,
+    destination: &Path,
+    mode: FileMode,
+) -> Result<()> {
     writer.flush().map_err(file_error)?;
     let temp = writer.into_inner().map_err(file_error)?;
     temp.as_file().sync_all().map_err(file_error)?;
-    temp.persist_noclobber(destination).map_err(file_error)?;
+    match mode {
+        FileMode::New => temp.persist_noclobber(destination),
+        FileMode::Replace => temp.persist(destination),
+    }
+    .map_err(file_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn replaces_existing_export_only_after_finishing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("export.sql");
+        std::fs::write(&path, "previous export").unwrap();
+
+        let mut writer = output_file(&path, FileMode::Replace).unwrap();
+        writer.write_all(b"incomplete export").unwrap();
+        drop(writer);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous export");
+        assert!(output_file(&path, FileMode::New).is_err());
+
+        let mut writer = output_file(&path, FileMode::Replace).unwrap();
+        writer.write_all(b"new export").unwrap();
+        finish_file(writer, &path, FileMode::Replace).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new export");
+    }
 }
 
 pub fn save_script(destination: &Path, sql: &str) -> Result<()> {
     if sql.len() > crate::query::MAX_SCRIPT_BYTES {
         return Err(invalid("SQL 文件上限为 8 MiB"));
     }
-    let mut writer = output_file(destination)?;
+    let mut writer = output_file(destination, FileMode::New)?;
     writer.write_all(sql.as_bytes()).map_err(file_error)?;
-    finish_file(writer, destination)
+    finish_file(writer, destination, FileMode::New)
 }
 
 fn csv_record<'a>(
@@ -118,7 +173,7 @@ pub fn write_result_csv(destination: &Path, columns: &[String], rows: &[TextRow]
     {
         return Err(invalid("查询结果格式无效"));
     }
-    let mut writer = output_file(destination)?;
+    let mut writer = output_file(destination, FileMode::New)?;
     writer.write_all(b"\xEF\xBB\xBF").map_err(file_error)?;
     csv_record(
         &mut writer,
@@ -127,7 +182,7 @@ pub fn write_result_csv(destination: &Path, columns: &[String], rows: &[TextRow]
     for row in rows {
         csv_record(&mut writer, row.iter().map(Option::as_deref))?;
     }
-    finish_file(writer, destination)
+    finish_file(writer, destination, FileMode::New)
 }
 
 pub async fn write_table_csv(
@@ -153,7 +208,7 @@ pub async fn write_table_csv(
         "SELECT {select} FROM {}{condition}{order}",
         table.qualified(engine)
     );
-    let mut writer = output_file(destination)?;
+    let mut writer = output_file(destination, FileMode::New)?;
     writer.write_all(b"\xEF\xBB\xBF").map_err(file_error)?;
     csv_record(
         &mut writer,
@@ -174,7 +229,7 @@ pub async fn write_table_csv(
             Ok(())
         })
         .await?;
-    finish_file(writer, destination)?;
+    finish_file(writer, destination, FileMode::New)?;
     Ok(ExportResult {
         path: destination.to_string_lossy().into_owned(),
         rows,
@@ -591,6 +646,7 @@ async fn stream_data(
     table: &Relation,
     columns: &[Column],
     writer: &mut (impl Write + Send),
+    mut report_rows: impl FnMut(u64) + Send,
 ) -> Result<u64> {
     let name = table.qualified(engine);
     let columns: Vec<_> = columns.iter().filter(|column| !column.generated).collect();
@@ -655,6 +711,7 @@ async fn stream_data(
                 line(writer, ");")?;
             }
             rows += 1;
+            report_rows(rows);
             Ok(())
         })
         .await?;
@@ -736,9 +793,10 @@ pub async fn write_sql(
     engine: Engine,
     target: &ExportTarget,
     destination: &Path,
+    progress: impl Fn(ExportProgress) + Send + Sync,
 ) -> Result<ExportResult> {
     target.validate(engine)?;
-    let mut writer = output_file(destination)?;
+    let mut writer = output_file(destination, FileMode::Replace)?;
     line(
         &mut writer,
         "-- DataPilot SQL export: table definitions and data.",
@@ -788,7 +846,18 @@ pub async fn write_sql(
     let mut deferred = Deferred::default();
     let mut namespaces = std::collections::BTreeSet::new();
     let mut rows = 0u64;
-    for table in &tables {
+    for (completed_tables, table) in tables.iter().enumerate() {
+        let table_name = table.qualified(engine);
+        let report = |completed_tables, rows| {
+            progress(ExportProgress::Writing {
+                completed_tables,
+                total_tables: tables.len(),
+                table: table_name.clone(),
+                rows,
+            });
+        };
+        report(completed_tables, rows);
+        let mut last_update = Instant::now();
         let mut columns = metadata::columns(driver, engine, table).await?;
         if let Some(column) = columns.iter().find(|column| column.unsupported) {
             return Err(database_error(format!(
@@ -834,9 +903,18 @@ pub async fn write_sql(
                 sql_server_definition(driver, table, &columns, &mut writer, &mut deferred).await?
             }
         }
-        rows += stream_data(driver, engine, table, &columns, &mut writer).await?;
+        let table_rows = stream_data(driver, engine, table, &columns, &mut writer, |table_rows| {
+            if last_update.elapsed() >= Duration::from_millis(250) {
+                report(completed_tables, rows + table_rows);
+                last_update = Instant::now();
+            }
+        })
+        .await?;
+        rows += table_rows;
+        report(completed_tables + 1, rows);
     }
 
+    progress(ExportProgress::Finishing);
     for statement in deferred.local.iter().chain(&deferred.foreign) {
         line(&mut writer, statement)?;
     }
@@ -851,7 +929,7 @@ pub async fn write_sql(
         }
         Engine::SqlServer => line(&mut writer, "\nCOMMIT TRANSACTION;")?,
     }
-    finish_file(writer, destination)?;
+    finish_file(writer, destination, FileMode::Replace)?;
     Ok(ExportResult {
         path: destination.to_string_lossy().into_owned(),
         tables: tables.len(),

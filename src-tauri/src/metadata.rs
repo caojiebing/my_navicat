@@ -7,6 +7,105 @@ use serde::Serialize;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IndexColumn {
+    name: String,
+    method: String,
+    unique: bool,
+    primary: bool,
+    column: Option<String>,
+    included: bool,
+}
+
+pub async fn indexes(
+    driver: &mut Driver,
+    engine: Engine,
+    table: &Relation,
+) -> Result<Vec<IndexColumn>> {
+    let namespace = table.schema.as_deref().unwrap_or(&table.database);
+    let sql = match engine {
+        Engine::Mysql => {
+            "SELECT CONVERT(INDEX_NAME USING utf8mb4) COLLATE utf8mb4_general_ci,
+            INDEX_TYPE, IF(NON_UNIQUE = 0, '1', '0'),
+            IF(INDEX_NAME = 'PRIMARY', '1', '0'),
+            CONVERT(CONCAT(COLUMN_NAME, IF(SUB_PART IS NULL, '', CONCAT('(', SUB_PART, ')')),
+                   IF(COLLATION = 'D', ' DESC', '')) USING utf8mb4) COLLATE utf8mb4_general_ci, '0'
+            FROM information_schema.STATISTICS
+            WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?
+            ORDER BY INDEX_NAME, SEQ_IN_INDEX"
+        }
+        Engine::Postgres => {
+            "SELECT ix.relname::text, m.amname::text,
+            CASE WHEN i.indisunique THEN '1' ELSE '0' END,
+            CASE WHEN i.indisprimary THEN '1' ELSE '0' END,
+            pg_get_indexdef(ix.oid, k.pos, true),
+            CASE WHEN k.pos > i.indnkeyatts THEN '1' ELSE '0' END
+            FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+            JOIN pg_catalog.pg_class ix ON ix.oid = i.indexrelid
+            JOIN pg_catalog.pg_am m ON m.oid = ix.relam
+            CROSS JOIN LATERAL generate_series(1, i.indnatts) AS k(pos)
+            WHERE n.nspname = $1 AND t.relname = $2 AND i.indisvalid
+            ORDER BY ix.relname, k.pos"
+        }
+        Engine::SqlServer => {
+            "SELECT i.name, i.type_desc,
+            CONVERT(nvarchar(1), i.is_unique), CONVERT(nvarchar(1), i.is_primary_key),
+            c.name + CASE WHEN k.is_descending_key = 1 THEN N' DESC' ELSE N'' END,
+            CONVERT(nvarchar(1), k.is_included_column)
+            FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id
+            JOIN sys.indexes i ON i.object_id = t.object_id
+            JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id
+            LEFT JOIN sys.columns c ON c.object_id = k.object_id AND c.column_id = k.column_id
+            WHERE s.name = @P1 AND t.name = @P2 AND i.type IN (1, 2)
+              AND i.is_hypothetical = 0 AND i.is_disabled = 0
+              AND (k.key_ordinal > 0 OR k.is_included_column = 1)
+            ORDER BY i.index_id, k.is_included_column, k.key_ordinal, k.index_column_id"
+        }
+    };
+    driver
+        .text_rows(sql, &[namespace, &table.name])
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(IndexColumn {
+                name: required(row, 0)?.into(),
+                method: required(row, 1)?.into(),
+                unique: required(row, 2)? == "1",
+                primary: required(row, 3)? == "1",
+                column: nullable(row, 4).map(str::to_owned),
+                included: required(row, 5)? == "1",
+            })
+        })
+        .collect()
+}
+
+pub async fn view_definition(
+    driver: &mut Driver,
+    engine: Engine,
+    view: &Relation,
+) -> Result<String> {
+    let namespace = view.schema.as_deref().unwrap_or(&view.database);
+    let sql = match engine {
+        Engine::Mysql => "SELECT CONVERT(VIEW_DEFINITION USING utf8mb4) COLLATE utf8mb4_general_ci
+            FROM information_schema.VIEWS WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?",
+        Engine::Postgres => "SELECT pg_get_viewdef(c.oid, true)
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('v', 'm')",
+        Engine::SqlServer => "SELECT m.definition FROM sys.views v
+            JOIN sys.schemas s ON s.schema_id = v.schema_id
+            JOIN sys.sql_modules m ON m.object_id = v.object_id
+            WHERE s.name = @P1 AND v.name = @P2",
+    };
+    let rows = driver.text_rows(sql, &[namespace, &view.name]).await?;
+    rows.first()
+        .and_then(|row| nullable(row, 0))
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| database_error("视图不存在，或当前账号无法查看定义"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QueryObject {
     pub schema: Option<String>,
     pub name: String,
@@ -105,7 +204,10 @@ SELECT CONVERT(c.COLUMN_NAME USING utf8mb4) COLLATE utf8mb4_general_ci,
          IF(c.EXTRA = '', '', CONCAT(' ', c.EXTRA)),
          IF(c.GENERATION_EXPRESSION = '', '', CONCAT(' AS (', c.GENERATION_EXPRESSION, ')')))
          USING utf8mb4) COLLATE utf8mb4_general_ci,
-       CASE WHEN c.EXTRA LIKE '%auto_increment%' THEN '1' ELSE '0' END
+       CASE WHEN c.EXTRA LIKE '%auto_increment%' THEN '1' ELSE '0' END,
+       CONVERT(c.COLUMN_TYPE USING utf8mb4) COLLATE utf8mb4_general_ci, c.IS_NULLABLE,
+       CONVERT(c.COLUMN_DEFAULT USING utf8mb4) COLLATE utf8mb4_general_ci,
+       CONVERT(c.COLUMN_COMMENT USING utf8mb4) COLLATE utf8mb4_general_ci
 FROM information_schema.COLUMNS c
 JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
 LEFT JOIN information_schema.KEY_COLUMN_USAGE k
@@ -120,7 +222,8 @@ SELECT a.attname::text, t.typname::text, format_type(a.atttypid, a.atttypmod),
         WHERE key.attnum = a.attnum AND key.ordinal <= i.indnkeyatts), a.attnotnull::text,
        pg_get_expr(d.adbin, d.adrelid), a.attgenerated::text, a.attidentity::text,
        tn.nspname::text, CASE WHEN a.attcollation <> t.typcollation THEN
-           quote_ident(cn.nspname) || '.' || quote_ident(cl.collname) END
+           quote_ident(cn.nspname) || '.' || quote_ident(cl.collname) END,
+       col_description(c.oid, a.attnum)
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
@@ -142,7 +245,8 @@ SELECT c.name, ty.name, CONVERT(nvarchar(12), c.max_length),
        CONVERT(nvarchar(100), ic.seed_value), CONVERT(nvarchar(100), ic.increment_value),
        c.collation_name,
        CASE WHEN ty.is_user_defined = 1 OR c.xml_collection_id <> 0 OR c.is_filestream = 1
-               OR c.is_sparse = 1 OR c.encryption_type IS NOT NULL THEN N'1' ELSE N'0' END
+               OR c.is_sparse = 1 OR c.encryption_type IS NOT NULL THEN N'1' ELSE N'0' END,
+       CONVERT(nvarchar(4000), ep.value)
 FROM sys.tables t
 JOIN sys.schemas s ON s.schema_id = t.schema_id
 JOIN sys.columns c ON c.object_id = t.object_id
@@ -152,6 +256,8 @@ LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id
 LEFT JOIN sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id
 LEFT JOIN sys.indexes i ON i.object_id = c.object_id AND i.is_primary_key = 1
 LEFT JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id AND k.column_id = c.column_id AND k.key_ordinal > 0
+LEFT JOIN sys.extended_properties ep ON ep.class = 1 AND ep.major_id = c.object_id
+  AND ep.minor_id = c.column_id AND ep.name = N'MS_Description'
 WHERE s.name = @P1 AND t.name = @P2 AND c.is_hidden = 0
 ORDER BY c.column_id";
 
@@ -188,6 +294,12 @@ fn primary(row: &TextRow, index: usize) -> Option<i32> {
 fn mysql_column(row: TextRow) -> Result<Column> {
     let native_type = required(&row, 1)?;
     Ok(Column {
+        data_type: required(&row, 6)?.into(),
+        nullable: required(&row, 7)? == "YES",
+        default_value: nullable(&row, 8).map(str::to_owned),
+        comment: nullable(&row, 9)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
         name: required(&row, 0)?.into(),
         native_type: native_type.into(),
         definition: format!(
@@ -240,6 +352,12 @@ fn postgres_column(row: TextRow) -> Result<Column> {
         definition.push_str(" NOT NULL");
     }
     Ok(Column {
+        data_type: required(&row, 2)?.into(),
+        nullable: required(&row, 4)? != "true",
+        default_value: nullable(&row, 5)
+            .filter(|_| !generated && identity.is_empty())
+            .map(str::to_owned),
+        comment: nullable(&row, 10).map(str::to_owned),
         name: name.into(),
         native_type: native_type.into(),
         definition,
@@ -255,8 +373,10 @@ fn sql_server_column(row: TextRow) -> Result<Column> {
     let native_type = required(&row, 1)?;
     let mut definition = ident(Engine::SqlServer, name);
     let generated;
+    let data_type;
     let mut identity = false;
     if let Some(expression) = nullable(&row, 8) {
+        data_type = native_type.into();
         definition.push_str(&format!(" AS {expression}"));
         if nullable(&row, 9) == Some("1") {
             definition.push_str(" PERSISTED");
@@ -291,6 +411,7 @@ fn sql_server_column(row: TextRow) -> Result<Column> {
         };
         definition.push(' ');
         definition.push_str(&type_declaration);
+        data_type = type_declaration;
         if let Some(collation) = nullable(&row, 12) {
             definition.push_str(&format!(" COLLATE {collation}"));
         }
@@ -309,6 +430,10 @@ fn sql_server_column(row: TextRow) -> Result<Column> {
         generated = matches!(native_type, "timestamp" | "rowversion");
     }
     Ok(Column {
+        data_type,
+        nullable: required(&row, 6)? == "1",
+        default_value: nullable(&row, 7).map(str::to_owned),
+        comment: nullable(&row, 14).map(str::to_owned),
         name: name.into(),
         native_type: native_type.into(),
         definition,

@@ -14,13 +14,13 @@ mod session;
 mod store;
 
 use std::{io::Read, path::PathBuf, sync::Mutex};
-use tauri::{Manager, State, WebviewWindow};
+use tauri::{ipc::JavaScriptChannelId, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use dataset::{Relation, TablePage};
-use export::{ExportResult, ExportTarget};
+use export::{ExportProgress, ExportResult, ExportTarget};
 use model::{CatalogRequest, ConnectionDraft, PublicProfile, Result, Settings};
 use session::{limited, lock, Session, Sessions, TaskRegistry};
 use store::{password, Store};
@@ -214,6 +214,24 @@ async fn load_structure(
 }
 
 #[tauri::command]
+async fn load_indexes(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    table: Relation,
+) -> Result<Vec<metadata::IndexColumn>> {
+    state.sessions.ready(id)?.indexes(&table).await
+}
+
+#[tauri::command]
+async fn load_view_definition(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    view: Relation,
+) -> Result<String> {
+    state.sessions.ready(id)?.view_definition(&view).await
+}
+
+#[tauri::command]
 async fn load_query_objects(
     state: State<'_, Workspace>,
     id: Uuid,
@@ -335,7 +353,9 @@ async fn export_sql(
     id: Uuid,
     request_id: Uuid,
     target: ExportTarget,
+    progress: Option<JavaScriptChannelId>,
 ) -> Result<Option<ExportResult>> {
+    let channel = progress.map(|id| id.channel_on(window.as_ref().clone()));
     let task = state.tasks.start(request_id)?;
     let session = state.sessions.ready(id)?;
     target.validate(session.engine())?;
@@ -348,7 +368,16 @@ async fn export_sql(
     else {
         return Ok(None);
     };
-    session.export(&target, &path, &task.cancel).await.map(Some)
+    let report = |update| {
+        if let Some(channel) = &channel {
+            let _ = channel.send(update);
+        }
+    };
+    report(ExportProgress::Preparing);
+    session
+        .export(&target, &path, &task.cancel, report)
+        .await
+        .map(Some)
 }
 
 async fn pick_save_file(
@@ -508,6 +537,8 @@ fn main() {
             load_table_page,
             run_query,
             load_structure,
+            load_indexes,
+            load_view_definition,
             load_query_objects,
             load_query_columns,
             delete_table_row,

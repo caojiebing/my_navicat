@@ -189,6 +189,26 @@ impl Session {
         .map_err(|error| error.redact(&self.password))
     }
 
+    pub async fn indexes(&self, table: &Relation) -> Result<Vec<metadata::IndexColumn>> {
+        table.validate(self.config.engine)?;
+        limited(&self.cancel, self.config.timeout_seconds, async {
+            let mut driver = Driver::connect(&self.config, &table.database, &self.password).await?;
+            metadata::indexes(&mut driver, self.config.engine, table).await
+        })
+        .await
+        .map_err(|error| error.redact(&self.password))
+    }
+
+    pub async fn view_definition(&self, view: &Relation) -> Result<String> {
+        view.validate(self.config.engine)?;
+        limited(&self.cancel, self.config.timeout_seconds, async {
+            let mut driver = Driver::connect(&self.config, &view.database, &self.password).await?;
+            metadata::view_definition(&mut driver, self.config.engine, view).await
+        })
+        .await
+        .map_err(|error| error.redact(&self.password))
+    }
+
     pub async fn query_objects(&self, database: &str) -> Result<Vec<QueryObject>> {
         dataset::validate_name(database)?;
         limited(&self.cancel, self.config.timeout_seconds, async {
@@ -268,6 +288,7 @@ impl Session {
         target: &ExportTarget,
         path: &Path,
         cancel: &CancellationToken,
+        progress: impl Fn(export::ExportProgress) + Send + Sync,
     ) -> Result<ExportResult> {
         target.validate(self.config.engine)?;
         let work = async {
@@ -277,7 +298,7 @@ impl Session {
                 Driver::connect(&self.config, &target.database, &self.password),
             )
             .await?;
-            export::write_sql(&mut driver, self.config.engine, target, path).await
+            export::write_sql(&mut driver, self.config.engine, target, path, progress).await
         };
         tokio::select! {
             biased;

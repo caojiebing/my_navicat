@@ -4,13 +4,15 @@ import { version } from '../package.json'
 import { desktop } from './desktop'
 import {
   engineKinds, engineList, engines, errorLabel, failure, kinds, nodeId,
-  type CatalogNode, type Engine, type ExportTarget, type Failure, type FavoriteTable, type Profile, type Theme,
+  type CatalogNode, type Engine, type ExportProgress, type ExportTarget, type Failure, type FavoriteTable, type Profile, type Theme,
 } from './model'
 import { useWorkspace } from './workspace'
+import { quoteIdentifier } from './table-design'
 import ActionMenu, { type MenuItem } from './components/ActionMenu.vue'
 import AppDialog from './components/AppDialog.vue'
 import AppIcon from './components/AppIcon.vue'
 import ConnectionDialog from './components/ConnectionDialog.vue'
+import CreateTableDialog from './components/CreateTableDialog.vue'
 import ExplorerTree from './components/ExplorerTree.vue'
 import WorkspaceContent from './components/WorkspaceContent.vue'
 import ExportDatabaseDialog from './components/ExportDatabaseDialog.vue'
@@ -26,12 +28,16 @@ const showExplorer = ref(true)
 const resizeWidth = ref<number>()
 const menu = ref<{ id: string; items: MenuItem[]; x: number; y: number }>()
 const connectionForm = ref<{ engine: Engine; profile?: Profile }>()
+const tableForm = ref<{ node: CatalogNode; engine: Engine; profileId: string; database: string }>()
 const prompt = ref<{ type: 'password' | 'remove' | 'about'; profile?: Profile }>()
 const password = ref('')
 const alert = ref<Failure>()
 const notice = ref('')
 const exportPath = ref('')
 const exporting = ref('')
+const exportProgress = ref<ExportProgress>()
+const exportError = ref<Failure>()
+const cancellingExport = ref(false)
 const exportDialog = ref<'backup' | 'export'>()
 const importing = ref(false)
 const showFavorites = ref(false)
@@ -63,14 +69,14 @@ function newQuery(node?: CatalogNode, sql = '') {
   store.openQuery({ profileId: id, database, sql })
 }
 
-function selectFrom(node: CatalogNode, engine: Engine) {
-  const quote = (part: string) => {
-    if (engine === 'mysql') return '`' + part.replaceAll('`', '``') + '`'
-    if (engine === 'sqlServer') return '[' + part.replaceAll(']', ']]') + ']'
-    return '"' + part.replaceAll('"', '""') + '"'
-  }
-  const path = [node.schema ?? node.database, node.label].filter((part): part is string => !!part).map(quote).join('.')
-  newQuery(node, engine === 'sqlServer' ? `SELECT TOP (1000) * FROM ${path};` : `SELECT * FROM ${path} LIMIT 1000;`)
+function selectFrom(node: CatalogNode, count = false) {
+  const profile = store.profileIndex.get(node.profileId || '')
+  if (!profile || !node.database || store.states[profile.id] !== 'online') return
+  const engine = profile.engine
+  const path = [node.schema ?? node.database, node.label].map(part => quoteIdentifier(engine, part)).join('.')
+  const rows = engine === 'sqlServer' ? `SELECT TOP (1000) * FROM ${path};` : `SELECT * FROM ${path} LIMIT 1000;`
+  const countFunction = engine === 'sqlServer' ? 'COUNT_BIG' : 'COUNT'
+  newQuery(node, count ? `SELECT ${countFunction}(*) AS row_count FROM ${path};` : rows)
 }
 
 const favorites = computed(() => (store.settings.favoriteTables ?? []).filter(item => store.profileIndex.has(item.profileId)))
@@ -147,7 +153,7 @@ function create(engine: Engine, profile?: Profile) {
 }
 
 function listConnections(): MenuItem[] {
-  return engineList.map(engine => ({ label: engines[engine].name, icon: 'Database', action: () => create(engine) }))
+  return engineList.map(engine => ({ label: engines[engine].name, engine, action: () => create(engine) }))
 }
 
 function atButton(event: MouseEvent, id: string, items: MenuItem[]) {
@@ -216,8 +222,9 @@ function activate(node: CatalogNode) {
 
 function refresh(node?: CatalogNode) {
   const active = store.activeTab?.node
-  const activeTable = active?.level === 'object' && active.kind === 'table' ? active : undefined
-  if (activeTable && (!node || node.id === activeTable.id)) {
+  const activeRelation = active?.level === 'object' && (active.kind === 'table' || active.kind === 'view' || active.kind === 'materializedView')
+    ? active : undefined
+  if (activeRelation && (!node || node.id === activeRelation.id)) {
     dataRefresh.value++
     return
   }
@@ -242,24 +249,48 @@ function search() {
   }
 }
 
-function openCategory(kind: 'table' | 'view' | 'function') {
+async function openCategory(kind: 'table' | 'view' | 'function', event: MouseEvent) {
   const node = contextNode.value
-  if (!node || !canOpenCategory(kind)) return
-  const databaseId = nodeId(nodeId('connection', node.profileId || ''), node.database || '')
-  const scope = {
-    ...node,
-    id: node.schema ? nodeId(databaseId, node.schema) : databaseId,
-    level: node.schema ? 'schema' as const : 'database' as const,
+  if (!node?.database || !node.profileId || !canOpenCategory(kind)) return
+  const profile = store.profileIndex.get(node.profileId)
+  const databaseId = nodeId(nodeId('connection', node.profileId), node.database)
+  function show(scope: CatalogNode, schema?: string) {
+    const container: CatalogNode = {
+      ...scope, schema, id: schema ? nodeId(databaseId, schema) : databaseId,
+      level: schema ? 'schema' : 'database',
+    }
+    const category = store.categories(container).find(item => item.kind === kind)
+    if (category) store.openTab(category)
   }
-  const category = store.categories(scope).find(item => item.kind === kind)
-  if (category) store.openTab(category)
+  if (profile?.engine === 'mysql' || node.schema) {
+    show(node, node.schema)
+    return
+  }
+  const id = `schema-${kind}`
+  const placeholder: MenuItem = { label: '正在读取架构…', disabled: true, action: () => {} }
+  atButton(event, id, [placeholder])
+  const opened = menu.value
+  if (opened?.id !== id) return
+  try {
+    const cached = store.children({ ...node, id: databaseId, level: 'database' })
+    const schemas = cached.length ? cached.map(item => item.label)
+      : await desktop.catalog(node.profileId, { level: 'schemas', database: node.database })
+    if (menu.value !== opened) return
+    opened.items = schemas.length ? schemas.map(schema => ({
+      label: schema, icon: 'Layers', action: () => show(node, schema),
+    })) : [{ ...placeholder, label: '没有可用架构' }]
+  } catch (cause) {
+    if (menu.value !== opened) return
+    menu.value = undefined
+    report(cause)
+  }
 }
 
 function canOpenCategory(kind: 'table' | 'view' | 'function') {
   const node = contextNode.value
   const profile = store.profileIndex.get(node?.profileId || '')
   return !!(node?.database && profile && store.states[profile.id] === 'online' &&
-    (profile.engine === 'mysql' || node.schema) && engineKinds[profile.engine].includes(kind))
+    engineKinds[profile.engine].includes(kind))
 }
 
 function copy(label: string) {
@@ -298,21 +329,73 @@ async function exportSql(scope?: ReturnType<typeof exportScope>) {
   if (!scope || exporting.value) return
   const requestId = crypto.randomUUID()
   exporting.value = requestId
+  exportProgress.value = undefined
+  exportError.value = undefined
+  cancellingExport.value = false
   exportPath.value = ''
   alert.value = undefined
   notice.value = ''
   try {
-    const result = await desktop.exportSql(scope.id, requestId, scope.target)
+    const result = await desktop.exportSql(scope.id, requestId, scope.target, update => {
+      if (exporting.value === requestId) exportProgress.value = update
+    })
     if (result) {
+      exportProgress.value ??= { phase: 'finishing' }
       exportPath.value = result.path
       notice.value = `已导出 ${result.tables} 张表，${result.rows} 行`
     }
   } catch (error) {
-    if (failure(error).kind === 'cancelled') notice.value = '导出已取消'
+    const cause = failure(error)
+    if (cause.kind === 'cancelled') notice.value = '导出已取消'
+    else if (exportProgress.value) exportError.value = cause
     else report(error)
   } finally {
     exporting.value = ''
   }
+}
+
+async function cancelExport() {
+  const requestId = exporting.value
+  if (!requestId || cancellingExport.value) return
+  cancellingExport.value = true
+  exportError.value = undefined
+  try {
+    await desktop.cancel(requestId)
+  } catch (error) {
+    if (exporting.value !== requestId) return
+    cancellingExport.value = false
+    exportError.value = failure(error)
+  }
+}
+
+function closeExportProgress() {
+  if (!exporting.value) exportProgress.value = undefined
+}
+
+async function tableCreated(name: string, schema: string | null) {
+  const form = tableForm.value
+  tableForm.value = undefined
+  exportPath.value = ''
+  notice.value = `已创建表 ${name}`
+  if (!form) return
+  const profile = store.profileIndex.get(form.profileId)
+  if (!profile) return
+  const database = store.children(store.connection(profile)).find(node => node.database === form.database)
+  if (!database) return
+  await store.setExpanded(database, true)
+  const container = schema ? store.children(database).find(item => item.level === 'schema' && item.schema === schema) : database
+  if (!container) return
+  if (schema) await store.setExpanded(container, true)
+  const tables = store.children(container).find(item => item.kind === 'table')
+  if (!tables) return
+  await store.load(tables, true)
+  await store.setExpanded(tables, true)
+}
+
+function createTableTarget(node: CatalogNode) {
+  const profile = store.profileIndex.get(node.profileId || '')
+  if (!profile || !node.database || store.states[profile.id] !== 'online') return
+  tableForm.value = { node, engine: profile.engine, profileId: profile.id, database: node.database }
 }
 
 function nodeContext(node: CatalogNode, x: number, y: number) {
@@ -341,15 +424,26 @@ function nodeContext(node: CatalogNode, x: number, y: number) {
   }
   const scope = exportScope(node)
   const table = node.level === 'object' && node.kind === 'table'
+  const view = node.level === 'object' && (node.kind === 'view' || node.kind === 'materializedView')
+  const online = !!profile && store.states[profile.id] === 'online'
   const favorite = tableFavorite(node)
+  const canCreateTable = !!profile && !!node.database && (node.level === 'database' || node.level === 'schema'
+    || node.level === 'category' && node.kind === 'table')
   const exportMenu: MenuItem[] = node.level === 'database' || table ? [
     { label: table ? '导出表结构和数据' : '导出数据库', icon: 'Download',
       disabled: !scope || !!exporting.value, action: () => void exportSql(scope) },
   ] : []
   menu.value = { id: node.id, x, y, items: [
-    { label: table ? '查看数据' : node.level === 'object' ? '查看对象' : '打开', icon: 'FolderOpen', action: () => activate(node) },
+    { label: table ? '查看数据' : view ? '查看视图定义' : node.level === 'object' ? '查看对象' : '打开',
+      icon: view ? 'Eye' : 'FolderOpen', action: () => activate(node) },
+    ...(canCreateTable ? [{
+      label: '新建表', icon: 'Plus', disabled: !online, action: () => createTableTarget(node),
+    }] : []),
     ...(table ? [{ label: '查看表结构', icon: 'Columns3', action: () => store.openStructure(node) }] : []),
-    ...(table && profile ? [{ label: '在查询页生成 SELECT', icon: 'Code2', action: () => selectFrom(node, profile.engine) }] : []),
+    ...(table || view ? [
+      { label: '在查询页生成 SELECT', icon: 'Terminal', disabled: !online, action: () => selectFrom(node) },
+      { label: '在查询页统计行数', icon: 'Code2', disabled: !online, action: () => selectFrom(node, true) },
+    ] : []),
     ...(favorite ? [{
       label: favorites.value.some(item => favoriteId(item) === favoriteId(favorite)) ? '取消收藏' : '收藏表',
       icon: 'Star', disabled: savingFavorites.value, action: () => void toggleFavorite(favorite),
@@ -415,7 +509,6 @@ function menuItems(label: string): MenuItem[] {
 }
 
 const tools = [
-  { title: '用户', icon: 'Users' },
   { title: '表', icon: 'Table2', category: 'table' },
   { title: '视图', icon: 'Eye', category: 'view' },
   { title: '函数', icon: 'Braces', category: 'function' },
@@ -431,11 +524,11 @@ function toolEnabled(tool: ToolbarTool) {
   if (tool.title === '导出' || tool.title === '备份') return !exporting.value
   return 'category' in tool && canOpenCategory(tool.category)
 }
-function toolClick(tool: ToolbarTool) {
+function toolClick(tool: ToolbarTool, event: MouseEvent) {
   if (tool.title === '查询') newQuery()
   else if (tool.title === '导入') run(importSql)
   else if (tool.title === '导出' || tool.title === '备份') chooseExport(tool.title === '备份' ? 'backup' : 'export')
-  else if ('category' in tool) openCategory(tool.category)
+  else if ('category' in tool) void openCategory(tool.category, event)
 }
 
 function applyWidth(width: number) {
@@ -529,8 +622,8 @@ onBeforeUnmount(() => {
         <span class="toolbar-divider"></span>
         <template v-for="tool in tools" :key="tool.title">
           <span v-if="'separator' in tool" class="toolbar-divider"></span>
-          <button type="button" class="toolbar-button" :disabled="!toolEnabled(tool)"
-            :title="tool.title === '用户' ? '用户（后续阶段）' : tool.title === '导入' ? '打开 SQL 文件' : tool.title" @click="toolClick(tool)">
+          <button type="button" class="toolbar-button" data-menu-trigger :disabled="!toolEnabled(tool)"
+            :title="tool.title === '导入' ? '打开 SQL 文件' : tool.title" @click="toolClick(tool, $event)">
             <AppIcon :name="tool.icon" />{{ tool.title }}
           </button>
         </template>
@@ -565,7 +658,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <WorkspaceContent v-if="!activeQuery" :data-refresh="dataRefresh" @create="create" @activate="activate"
-          @context="nodeContext" @structure="store.openStructure" />
+          @context="nodeContext" @structure="store.openStructure" @query="selectFrom" @create-table="createTableTarget" />
         <template v-for="tab in store.tabs" :key="tab.node.id">
           <QueryWorkspace v-if="tab.query" v-show="store.active === tab.node.id"
             :state="tab.query" :active="store.active === tab.node.id" :theme="activeTheme" :find-key="queryFind"
@@ -587,21 +680,45 @@ onBeforeUnmount(() => {
         {{ currentProfile.name }} · {{ stateNames[store.states[currentProfile.id] || 'offline'] }}
       </span>
       <span class="spacer"></span>
-      <span v-if="exporting" class="status-segment export-status" role="status">
-        <AppIcon name="LoaderCircle" class="spinning" :size="13" />正在导出
-        <button class="icon-button" type="button" title="取消导出" aria-label="取消导出"
-          @click="run(() => desktop.cancel(exporting))"><AppIcon name="X" :size="13" /></button>
+      <span v-if="notice" class="status-segment" :class="{ 'success-text': exportPath }" role="status" :title="exportPath">
+        <AppIcon v-if="exportPath" name="Check" :size="13" />{{ notice }}
       </span>
-      <span v-else-if="notice" class="status-segment success-text" role="status" :title="exportPath"><AppIcon name="Check" :size="13" />{{ notice }}</span>
       <span class="status-segment version">DataPilot {{ version }}</span>
     </footer>
 
     <ActionMenu v-if="menu" :key="menu.id" :x="menu.x" :y="menu.y" :items="menu.items" @close="menu = undefined" />
     <ConnectionDialog v-if="connectionForm" :engine="connectionForm.engine" :profile="connectionForm.profile"
       :groups="groupNames" @close="connectionForm = undefined" />
+    <CreateTableDialog v-if="tableForm" :engine="tableForm.engine" :profile-id="tableForm.profileId" :database="tableForm.database"
+      :initial-schema="tableForm.node.schema" @close="tableForm = undefined" @created="tableCreated" />
     <ExportDatabaseDialog v-if="exportDialog" :backup="exportDialog === 'backup'" :profiles="onlineProfiles"
       :initial-id="toolbarExport?.id" :initial-database="toolbarExport?.target.database"
       @close="exportDialog = undefined" @export="scope => { exportDialog = undefined; void exportSql(scope) }" />
+    <AppDialog v-if="exportProgress" title="导出进度" compact :busy="!!exporting" @dismiss="closeExportProgress">
+      <div class="prompt-body">
+        <template v-if="exporting">
+          <p role="status">
+            {{ cancellingExport ? '正在取消…' : exportProgress.phase === 'preparing' ? '正在准备导出…'
+              : exportProgress.phase === 'finishing' ? '正在保存 SQL 文件…'
+              : `已导出 ${exportProgress.completedTables} / ${exportProgress.totalTables} 张表 · ${exportProgress.rows} 行` }}
+          </p>
+          <progress class="export-progress" aria-label="导出进度"
+            :max="exportProgress.phase === 'writing' ? exportProgress.totalTables : undefined"
+            :value="exportProgress.phase === 'writing' ? exportProgress.completedTables : undefined" />
+          <p v-if="exportProgress.phase === 'writing'" class="muted">{{ exportProgress.table }}</p>
+        </template>
+        <template v-else-if="notice">
+          <p role="status">{{ notice }}</p>
+          <p v-if="exportPath" class="muted">{{ exportPath }}</p>
+        </template>
+        <p v-if="exportError" class="error-text" role="alert">{{ exportError.message }}</p>
+        <footer class="dialog-actions">
+          <span class="spacer"></span>
+          <button v-if="exporting" class="button" type="button" :disabled="cancellingExport" @click="cancelExport">取消导出</button>
+          <button v-else class="button primary" type="button" @click="closeExportProgress">关闭</button>
+        </footer>
+      </div>
+    </AppDialog>
     <AppDialog v-if="showFavorites" title="表收藏" @dismiss="showFavorites = false">
       <div class="prompt-body">
         <p v-if="favoriteError" class="error-text" role="alert">{{ errorLabel(favoriteError) }} · {{ favoriteError.message }}</p>

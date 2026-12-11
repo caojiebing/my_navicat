@@ -13,6 +13,9 @@ const emit = defineEmits<{ connect: [profile: Profile]; history: [query: QueryTa
 const store = useWorkspace()
 const host = ref<HTMLElement>()
 const scrollbox = ref<HTMLElement>()
+const editorBox = ref<HTMLElement>()
+const resultsBox = ref<HTMLElement>()
+const resultsHeight = ref<number>()
 const scroll = ref(0)
 const editorReady = ref(false)
 const editorError = ref(false)
@@ -45,7 +48,9 @@ let completionProvider: { dispose(): void } | undefined
 let alive = true
 let generation = 0
 const profile = computed(() => store.profileIndex.get(props.state.profileId))
-const online = computed(() => !!profile.value && store.states[profile.value.id] === 'online')
+const connectionState = computed(() => profile.value && store.states[profile.value.id])
+const online = computed(() => connectionState.value === 'online')
+const connecting = computed(() => connectionState.value === 'connecting')
 const suggestions = createSqlSuggestions()
 const queryScope = () => ({
   engine: profile.value?.engine ?? 'sqlServer' as const,
@@ -61,8 +66,15 @@ const footerGap = computed(() => Math.max(0, (set.value?.rows.length ?? 0) - sta
 const canRun = computed(() => online.value && databases.value.includes(props.state.database) && !!script.value.trim() && !running.value)
 
 function changeProfile(event: Event) {
-  props.state.profileId = (event.target as HTMLSelectElement).value
+  const id = (event.target as HTMLSelectElement).value
+  if (id === props.state.profileId) return
+  props.state.profileId = id
   props.state.database = ''
+  requestConnection()
+}
+
+function requestConnection() {
+  if (profile.value && !online.value && !connecting.value) emit('connect', profile.value)
 }
 
 async function loadDatabases() {
@@ -170,16 +182,19 @@ async function beautify() {
   formattedError.value = ''
   try {
     const { format } = await import('sql-formatter')
-    const formatted = format(text, { language: dialects[profile.value?.engine ?? 'sqlServer'], keywordCase: 'upper' })
     if (!alive || text !== props.state.sql) return
+    const formatted = format(text, { language: dialects[profile.value?.engine ?? 'sqlServer'], keywordCase: 'upper' })
     if (instance && model) {
       instance.pushUndoStop()
       instance.executeEdits('format-sql', [{ range: model.getFullModelRange(), text: formatted }])
       instance.pushUndoStop()
       instance.focus()
-    } else props.state.sql = formatted
+    } else if (formatted !== text) {
+      props.state.sql = formatted
+      selectedText.value = ''
+    }
   } catch {
-    formattedError.value = '当前语法无法自动格式化。'
+    formattedError.value = '无法美化当前 SQL，请检查语法。'
   }
 }
 
@@ -241,6 +256,37 @@ async function stop() {
   try { await desktop.cancel(running.value) }
   catch (error) { queryError.value = failure(error); stopping.value = false }
 }
+
+const RESULT_MIN = 90
+const EDITOR_MIN = 105
+
+function resultLimit(current: number) {
+  return Math.max(RESULT_MIN, current + (editorBox.value?.getBoundingClientRect().height ?? 0) - EDITOR_MIN)
+}
+
+function resizeResults(event: PointerEvent) {
+  if (event.button !== 0) return
+  event.preventDefault()
+  const separator = event.currentTarget as HTMLElement
+  const startY = event.clientY
+  const startHeight = resultsBox.value?.getBoundingClientRect().height ?? 0
+  const limit = resultLimit(startHeight)
+  separator.setPointerCapture(event.pointerId)
+  const move = (moveEvent: PointerEvent) => {
+    resultsHeight.value = Math.round(Math.min(limit, Math.max(RESULT_MIN, startHeight + startY - moveEvent.clientY)))
+  }
+  const finish = () => {
+    separator.removeEventListener('pointermove', move)
+    separator.removeEventListener('lostpointercapture', finish)
+  }
+  separator.addEventListener('pointermove', move)
+  separator.addEventListener('lostpointercapture', finish)
+}
+
+function stepResults(delta: number) {
+  const current = resultsHeight.value ?? resultsBox.value?.getBoundingClientRect().height ?? 0
+  resultsHeight.value = Math.round(Math.min(resultLimit(current), Math.max(RESULT_MIN, current + delta)))
+}
 </script>
 
 <template>
@@ -252,11 +298,13 @@ async function stop() {
           <option v-for="item in store.profiles" :key="item.id" :value="item.id">{{ item.name }}</option>
         </select>
       </label>
-      <button v-if="profile && !online" class="icon-button" type="button" title="打开连接" aria-label="打开查询连接"
-        :disabled="store.states[profile.id] === 'connecting'" @click="emit('connect', profile)"><AppIcon name="Plug" /></button>
+      <button v-if="profile && !online" class="icon-button" type="button" :title="connecting ? '正在连接' : '打开连接'"
+        aria-label="打开查询连接" :disabled="connecting" @click="requestConnection">
+        <AppIcon :name="connecting ? 'LoaderCircle' : 'Plug'" :class="{ spinning: connecting }" />
+      </button>
       <label>数据库
         <select v-model="state.database" :disabled="!online || loadingDatabases || !!running" aria-label="查询数据库">
-          <option value="" disabled>{{ loadingDatabases ? '正在加载…' : '选择数据库' }}</option>
+          <option value="" disabled>{{ connecting ? '正在连接…' : loadingDatabases ? '正在加载…' : '选择数据库' }}</option>
           <option v-for="name in databases" :key="name" :value="name">{{ name }}</option>
         </select>
       </label>
@@ -266,8 +314,8 @@ async function stop() {
       <button class="icon-button" type="button" title="查询历史" aria-label="查询历史" @click="showHistory = true"><AppIcon name="Clock3" /></button>
       <button class="icon-button" type="button" title="另存为 SQL 文件 (Ctrl+S)" aria-label="另存为 SQL 文件"
         :disabled="fileAction || !state.sql.trim()" @click="saveSql"><AppIcon name="Save" /></button>
-      <button class="button" type="button" title="格式化 SQL (Shift+Alt+F)" :disabled="!state.sql.trim()" @click="beautify">
-        <AppIcon name="Code2" />格式化
+      <button class="button" type="button" title="美化 SQL (Shift+Alt+F)" :disabled="!state.sql.trim()" @click="beautify">
+        <AppIcon name="Code2" />美化
       </button>
       <button v-if="running" class="button" type="button" :disabled="stopping" @click="stop">
         <AppIcon name="X" />{{ stopping ? '正在停止' : '停止' }}
@@ -279,7 +327,7 @@ async function stop() {
     <div v-if="databaseError" class="inline-error" role="alert">
       <span>{{ databaseError.message }}</span><button class="button" type="button" @click="loadDatabases">重试</button>
     </div>
-    <div class="query-editor">
+    <div ref="editorBox" class="query-editor">
       <div ref="host" class="monaco-host" :class="{ 'editor-fallback': editorError }"></div>
       <textarea v-if="editorError" v-model="state.sql" class="sql-fallback" aria-label="SQL 编辑器" spellcheck="false"
         @select="fallbackSelection" @keyup="fallbackSelection" @click="fallbackSelection"
@@ -287,7 +335,10 @@ async function stop() {
       <span v-else-if="!editorReady" class="query-loading muted" role="status">正在加载编辑器</span>
     </div>
     <div v-if="formattedError" class="inline-error" role="alert">{{ formattedError }}</div>
-    <section class="query-results" aria-label="查询结果">
+    <div class="query-splitter" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="调整查询结果高度"
+      @pointerdown="resizeResults" @keydown.up.prevent="stepResults(12)" @keydown.down.prevent="stepResults(-12)"></div>
+    <section ref="resultsBox" class="query-results" aria-label="查询结果"
+      :style="resultsHeight ? { flex: `0 0 ${resultsHeight}px` } : undefined">
       <div class="object-actions query-results-toolbar">
         <span v-if="running" role="status"><AppIcon name="LoaderCircle" class="spinning" /> 正在执行</span>
         <template v-else-if="result?.sets.length">

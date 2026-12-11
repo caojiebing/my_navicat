@@ -185,14 +185,16 @@ async fn check_data(engine: Engine, prefix: &str, port: u16, schema: Option<&str
             table,
         };
         let file = out.join(format!("{prefix}-{scope}.sql"));
-        let result = session.export(&target, &file, &cancel).await.unwrap();
+        std::fs::write(&file, "old export").unwrap();
+        let result = session
+            .export(&target, &file, &cancel, |_| {})
+            .await
+            .unwrap();
         assert_eq!((result.tables, result.rows), (count, rows));
         let content = std::fs::read_to_string(&file).unwrap();
         assert!(content.contains("CREATE TABLE"));
         assert!(content.contains("分页验收"));
         assert_eq!(content.matches("INSERT INTO ").count() as u64, rows);
-        assert!(session.export(&target, &file, &cancel).await.is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
     }
 }
 

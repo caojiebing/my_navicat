@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { engineList, engines, errorLabel, type CatalogNode, type Engine, type TreeRow } from '../model'
+import { engineList, errorLabel, objectIcons, type CatalogNode, type Engine, type TreeRow } from '../model'
 import { useWorkspace } from '../workspace'
 import AppIcon from './AppIcon.vue'
+import EngineLogo from './EngineLogo.vue'
 
 const emit = defineEmits<{
   create: [event: MouseEvent]
@@ -17,16 +18,14 @@ const dragging = ref('')
 const dropTarget = ref('')
 const tabStop = computed(() => store.currentNode?.id || store.tree[0]?.node.id)
 const stateNames = { offline: '未连接', online: '已连接', connecting: '正在连接', failed: '连接失败' }
-const kindIcons = { table: 'Table2', view: 'Eye', materializedView: 'Layers', procedure: 'FileCode2', function: 'Braces', event: 'Clock3', sequence: 'Columns3' }
 
 defineExpose({ focusSearch: () => search.value?.focus() })
 
 function icon(row: TreeRow) {
   const { node, open } = row
   if (node.level === 'group' || node.level === 'category') return open ? 'FolderOpen' : 'Folder'
-  if (node.level === 'database') return 'Database'
   if (node.level === 'schema') return 'Layers'
-  return kindIcons[node.kind || 'table']
+  return objectIcons[node.kind || 'table']
 }
 
 function engine(node: CatalogNode): Engine {
@@ -164,8 +163,8 @@ async function drop(event: DragEvent, node: CatalogNode) {
             <AppIcon :name="row.open ? 'ChevronDown' : 'ChevronRight'" :size="14" />
           </button>
           <span v-else class="tree-arrow"></span>
-          <span v-if="row.node.level === 'connection'" class="engine-mark small" :class="engine(row.node)"
-            :title="engines[engine(row.node)].name">{{ engines[engine(row.node)].mark }}</span>
+          <EngineLogo v-if="row.node.level === 'connection' || row.node.level === 'database'" :engine="engine(row.node)"
+            :size="row.node.level === 'connection' ? 'small' : 'compact'" labeled />
           <AppIcon v-else :name="icon(row)" :size="16" class="node-icon" />
           <span class="tree-label" :title="row.node.label">{{ row.node.label }}</span>
           <template v-if="row.node.level === 'connection'">

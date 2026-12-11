@@ -157,6 +157,10 @@ impl Driver {
 
 #[derive(Debug)]
 pub struct Column {
+    pub data_type: String,
+    pub nullable: bool,
+    pub default_value: Option<String>,
+    pub comment: Option<String>,
     pub name: String,
     pub native_type: String,
     pub definition: String,
@@ -257,10 +261,18 @@ pub struct TablePage {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Field {
     name: String,
     definition: String,
     primary: Option<i32>,
+    data_type: String,
+    nullable: bool,
+    default_value: Option<String>,
+    comment: Option<String>,
+    identity: bool,
+    generated: bool,
+    unsupported: bool,
 }
 
 pub async fn read_structure(
@@ -275,6 +287,13 @@ pub async fn read_structure(
             name: column.name,
             definition: column.definition,
             primary: column.primary,
+            data_type: column.data_type,
+            nullable: column.nullable,
+            default_value: column.default_value,
+            comment: column.comment,
+            identity: column.identity,
+            generated: column.generated,
+            unsupported: column.unsupported,
         })
         .collect())
 }

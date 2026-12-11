@@ -10,7 +10,8 @@ beforeEach(() => {
   vi.spyOn(desktop, 'available').mockReturnValue(true)
 })
 
-it('uses default TLS verification and saves the entered connection', async () => {
+it('defaults to disabled TLS when testing and saving a new MySQL connection', async () => {
+  const test = vi.spyOn(desktop, 'test').mockResolvedValue(undefined)
   const save = vi.spyOn(desktop, 'save').mockImplementation(async (draft: Draft) => ({
     ...draft.config, id: 'saved', hasPassword: draft.savePassword,
   }))
@@ -19,11 +20,17 @@ it('uses default TLS verification and saves the entered connection', async () =>
   await fields[0].setValue('本地数据库')
   await fields[1].setValue('本地')
   await wrapper.get('input[type="password"]').setValue('temporary')
-  await wrapper.get('input[type="checkbox"]').setValue(true)
+  expect(wrapper.get<HTMLSelectElement>('select:has(option[value="disabled"])').element.value).toBe('disabled')
+  await wrapper.findAll('button').find(button => button.text() === '测试连接')!.trigger('click')
+  await flushPromises()
+  expect(test).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ config: expect.objectContaining({ tls: 'disabled' }) }),
+    expect.any(String),
+  )
   await wrapper.get('form').trigger('submit')
   await flushPromises()
   expect(save).toHaveBeenCalledExactlyOnceWith({
-    ...newDraft('mysql'), config: { ...newDraft('mysql').config, name: '本地数据库', group: '本地' },
+    ...newDraft('mysql'), config: { ...newDraft('mysql').config, name: '本地数据库', group: '本地', tls: 'disabled' },
     password: 'temporary', savePassword: true,
   })
   expect(wrapper.emitted('close')).toHaveLength(1)

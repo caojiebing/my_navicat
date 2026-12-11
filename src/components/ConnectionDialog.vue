@@ -5,6 +5,7 @@ import { engines, errorLabel, failure, newDraft, type Engine, type Failure, type
 import { useWorkspace } from '../workspace'
 import AppDialog from './AppDialog.vue'
 import AppIcon from './AppIcon.vue'
+import EngineLogo from './EngineLogo.vue'
 
 const props = defineProps<{ engine: Engine; profile?: Profile; groups: string[] }>()
 const emit = defineEmits<{ close: [] }>()
@@ -84,7 +85,7 @@ function dismiss() {
   <AppDialog :title="profile ? '编辑连接' : '新建连接'" :busy="saving" @dismiss="dismiss">
     <form ref="form" class="connection-form" @submit.prevent="save" autocomplete="off">
       <div class="dialog-engine">
-        <span class="engine-mark" :class="engine">{{ engines[engine].mark }}</span>
+        <EngineLogo :engine="engine" />
         <strong>{{ engines[engine].name }}</strong>
       </div>
       <fieldset :disabled="!!request || saving">
@@ -110,7 +111,6 @@ function dismiss() {
             </span>
           </label>
         </div>
-        <label class="checkbox"><input v-model="draft.savePassword" type="checkbox" /> 保存密码</label>
         <div class="form-grid">
           <label>默认数据库<input v-model="draft.config.database" placeholder="可选" spellcheck="false" /></label>
           <label>连接超时（秒）<input v-model.number="draft.config.timeoutSeconds" type="number" required min="1" max="120" /></label>

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { engineList, engines, errorLabel, kinds, type CatalogNode, type Engine } from '../model'
+import { engineList, engines, errorLabel, kinds, objectIcons, type CatalogNode, type Engine } from '../model'
 import { useWorkspace } from '../workspace'
 import AppIcon from './AppIcon.vue'
+import EngineLogo from './EngineLogo.vue'
 import TableData from './TableData.vue'
 import TableStructure from './TableStructure.vue'
+import ViewDetails from './ViewDetails.vue'
 
 defineProps<{ dataRefresh: number }>()
 
@@ -13,6 +15,8 @@ const emit = defineEmits<{
   activate: [node: CatalogNode]
   context: [node: CatalogNode, x: number, y: number]
   structure: [node: CatalogNode]
+  query: [node: CatalogNode]
+  'create-table': [node: CatalogNode]
 }>()
 const store = useWorkspace()
 const node = computed(() => store.activeTab?.node)
@@ -35,6 +39,8 @@ const shown = computed(() => children.value.slice(start.value, start.value + win
 const topGap = computed(() => start.value * rowHeight)
 const endGap = computed(() => Math.max(children.value.length - start.value - shown.value.length, 0) * rowHeight)
 const catalogError = computed(() => node.value && store.catalogErrors[node.value.id])
+const canCreateTable = computed(() => !!node.value?.database && !!profile.value
+  && (node.value.level === 'database' || node.value.level === 'schema' || node.value.kind === 'table' && node.value.level === 'category'))
 
 watch(() => node.value?.id, () => {
   search.value = ''
@@ -49,6 +55,12 @@ watch([search, ascending, () => children.value.length], () => {
 function pick(child: CatalogNode) {
   selected.value = child.id
   if (child.level !== 'object') emit('activate', child)
+}
+
+function objectMenu(event: KeyboardEvent, child: CatalogNode) {
+  event.preventDefault()
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  emit('context', child, rect.left, rect.bottom)
 }
 </script>
 
@@ -65,7 +77,7 @@ function pick(child: CatalogNode) {
       <section class="start-panel" aria-label="数据库类型">
         <header><span>新建连接</span><span class="start-column">默认端口</span></header>
         <button v-for="engine in engineList" :key="engine" class="engine-option" @click="emit('create', engine)" type="button">
-          <span class="engine-mark" :class="engine">{{ engines[engine].mark }}</span>
+          <EngineLogo :engine="engine" />
           <strong>{{ engines[engine].name }}</strong>
           <span class="engine-port">{{ engines[engine].port }}</span>
           <AppIcon name="ArrowUpRight" :size="15" />
@@ -80,17 +92,26 @@ function pick(child: CatalogNode) {
             <AppIcon name="ChevronRight" :size="13" /><span>{{ segment }}</span>
           </template>
         </div>
-        <h1><AppIcon :name="node.level === 'object' ? 'FileCode2' : 'FolderOpen'" :size="19" />{{ node.label }}</h1>
+        <h1><AppIcon :name="node.kind ? objectIcons[node.kind] : 'FolderOpen'" :size="19" />{{ node.label }}</h1>
       </header>
       <div v-if="profile && store.states[profile.id] !== 'online'" class="workspace-empty">
         <AppIcon name="Unplug" :size="24" />
         <span>连接已断开</span>
         <button type="button" class="button" @click="emit('activate', store.connection(profile))">打开连接</button>
       </div>
-      <component :is="store.activeTab?.structure ? TableStructure : TableData"
-        v-else-if="node.level === 'object' && node.kind === 'table' && node.database && profile"
-        :key="node.id" :profile-id="profile.id" :table="{ database: node.database, schema: node.schema ?? null, name: node.label }"
-        :refresh-key="dataRefresh" :grid-options="store.activeTab?.gridOptions" @structure="emit('structure', node)" />
+      <template v-else-if="node.level === 'object' && node.kind === 'table' && node.database && profile">
+        <TableStructure v-if="store.activeTab?.structure"
+          :key="node.id" :profile-id="profile.id" :engine="profile.engine"
+          :table="{ database: node.database, schema: node.schema ?? null, name: node.label }"
+          :refresh-key="dataRefresh" />
+        <TableData v-else :key="node.id" :profile-id="profile.id"
+          :table="{ database: node.database, schema: node.schema ?? null, name: node.label }"
+          :refresh-key="dataRefresh" :grid-options="store.activeTab?.gridOptions" @structure="emit('structure', node)" />
+      </template>
+      <ViewDetails v-else-if="node.level === 'object' && (node.kind === 'view' || node.kind === 'materializedView') && node.database && profile"
+        :key="node.id" :profile-id="profile.id" :refresh-key="dataRefresh"
+        :view="{ database: node.database, schema: node.schema ?? null, name: node.label }"
+        @query="emit('query', node!)" />
       <div v-else-if="node.level === 'object'" class="object-details">
         <dl>
           <div><dt>对象名称</dt><dd>{{ node.label }}</dd></div>
@@ -103,8 +124,11 @@ function pick(child: CatalogNode) {
         <div class="object-actions">
           <label class="field-search"><AppIcon name="Search" :size="14" /><input v-model="search" type="search" placeholder="筛选对象" aria-label="筛选当前对象" /></label>
           <button class="icon-button" type="button" aria-label="刷新对象" title="刷新对象 (F5)"
-            :disabled="!!store.requests[node.id] || node.level !== 'category'" @click="store.load(node, true)"><AppIcon name="RefreshCw" /></button>
+            :disabled="!!store.requests[node.id]" @click="store.refresh(node)"><AppIcon name="RefreshCw" /></button>
           <span class="spacer"></span><span class="muted row-count">{{ children.length }} 个对象</span>
+          <button v-if="canCreateTable" class="toolbar-button" type="button" @click="emit('create-table', node)">
+            <AppIcon name="Plus" />新建表
+          </button>
         </div>
         <div v-if="catalogError" class="inline-error" role="alert">
           <AppIcon name="CircleAlert" />
@@ -128,8 +152,9 @@ function pick(child: CatalogNode) {
               <tr v-if="topGap" aria-hidden="true"><td :style="{ height: topGap + 'px' }" colspan="2"></td></tr>
               <tr v-for="(child, index) in shown" :key="child.id" :aria-rowindex="start + index + 2" :class="{ selected: selected === child.id }"
                 @click="selected = child.id" @dblclick="emit('activate', child)" @contextmenu.prevent="emit('context', child, $event.clientX, $event.clientY)">
-                <td><button class="table-name" type="button" @click="pick(child)" @keydown.enter.stop.prevent="emit('activate', child)">
-                  <AppIcon :name="child.level === 'object' ? 'FileCode2' : 'Folder'" :size="15" />{{ child.label }}
+                <td><button class="table-name" type="button" @click="pick(child)" @keydown.enter.stop.prevent="emit('activate', child)"
+                  @keydown.shift.f10="objectMenu($event, child)" @keydown.contextmenu="objectMenu($event, child)">
+                  <AppIcon :name="child.kind ? objectIcons[child.kind] : 'Folder'" :size="15" />{{ child.label }}
                 </button></td>
                 <td>{{ child.level === 'database' ? '数据库' : child.level === 'schema' ? '架构' : child.kind ? kinds[child.kind] : '' }}</td>
               </tr>

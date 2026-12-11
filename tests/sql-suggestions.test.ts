@@ -55,6 +55,8 @@ it('completes database-qualified objects and supplies dialect-appropriate templa
   expect(table.map(item => item.insert)).toEqual(['[A]]B]'])
   for (const engine of ['mysql', 'postgres', 'sqlServer'] as const) {
     const items = await source.complete(atCursor('sel|', engine)!, { ...scope, engine, profileId: '', databases: [] }, () => true)
+    expect(items[0]).toMatchObject({ kind: 'keyword', label: 'SELECT' })
+    expect(items.findIndex(item => item.kind === 'template')).toBeGreaterThan(0)
     const preview = items.find(item => item.label.includes('预览前'))!
     expect(preview.insert).toContain(engine === 'sqlServer' ? 'TOP (' : 'LIMIT ')
     expect(preview.insert).toContain('$' + '{1:')

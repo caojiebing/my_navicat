@@ -27,6 +27,11 @@ export interface ExportResult {
   rows: number
 }
 
+export type ExportProgress =
+  | { phase: 'preparing' }
+  | { phase: 'finishing' }
+  | { phase: 'writing'; completedTables: number; totalTables: number; table: string; rows: number }
+
 export interface TablePage {
   columns: string[]
   rows: Array<Array<string | null>>
@@ -65,6 +70,22 @@ export interface Field {
   name: string
   definition: string
   primary: number | null
+  dataType: string
+  nullable: boolean
+  defaultValue: string | null
+  comment: string | null
+  identity: boolean
+  generated: boolean
+  unsupported: boolean
+}
+
+export interface IndexColumn {
+  name: string
+  method: string
+  unique: boolean
+  primary: boolean
+  column: string | null
+  included: boolean
 }
 
 export interface QueryTabState {
@@ -123,9 +144,9 @@ export interface FavoriteTable extends Relation {
 }
 
 export const engines = {
-  mysql: { name: 'MySQL', port: 3306, user: 'root', charset: 'utf8mb4', mark: 'MY' },
-  sqlServer: { name: 'SQL Server', port: 1433, user: 'sa', charset: 'Unicode', mark: 'MS' },
-  postgres: { name: 'PostgreSQL', port: 5432, user: 'postgres', charset: 'UTF8', mark: 'PG' },
+  mysql: { name: 'MySQL', port: 3306, user: 'root', charset: 'utf8mb4', logo: '/database-logos/mysql.svg' },
+  sqlServer: { name: 'SQL Server', port: 1433, user: 'sa', charset: 'Unicode', logo: '/database-logos/sql-server.svg' },
+  postgres: { name: 'PostgreSQL', port: 5432, user: 'postgres', charset: 'UTF8', logo: '/database-logos/postgresql.png' },
 } as const
 
 export const engineList = Object.keys(engines) as Engine[]
@@ -133,6 +154,11 @@ export const engineList = Object.keys(engines) as Engine[]
 export const kinds: Record<ObjectKind, string> = {
   table: '表', view: '视图', materializedView: '物化视图', procedure: '存储过程',
   function: '函数', event: '事件', sequence: '序列',
+}
+
+export const objectIcons: Record<ObjectKind, string> = {
+  table: 'Table2', view: 'Eye', materializedView: 'Layers', procedure: 'FileCode2',
+  function: 'Braces', event: 'Clock3', sequence: 'Columns3',
 }
 
 export const engineKinds: Record<Engine, ObjectKind[]> = {
@@ -199,17 +225,18 @@ export function errorLabel(error: Failure) {
 export function newDraft(engine: Engine, profile?: Profile): Draft {
   if (profile) {
     const { id, hasPassword, ...config } = profile
-    return { id, config, password: null, savePassword: hasPassword }
+    return { id, config, password: null, savePassword: true }
   }
   const defaults = engines[engine]
   return {
     id: null,
     config: {
       name: '', engine, host: 'localhost', port: defaults.port, user: defaults.user,
-      database: '', charset: defaults.charset, timeoutSeconds: 10, tls: 'verify', caCertificate: '', group: '',
+      database: '', charset: defaults.charset, timeoutSeconds: 10,
+      tls: engine === 'mysql' ? 'disabled' : 'verify', caCertificate: '', group: '',
     },
     password: null,
-    savePassword: false,
+    savePassword: true,
   }
 }
 
