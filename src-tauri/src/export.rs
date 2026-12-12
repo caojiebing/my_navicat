@@ -153,7 +153,15 @@ pub fn save_script(destination: &Path, sql: &str) -> Result<()> {
     finish_file(writer, destination, FileMode::New)
 }
 
-fn csv_record<'a>(
+pub fn copy_result_csv(destination: &Path, source: &mut std::fs::File) -> Result<()> {
+    use std::io::Seek;
+    source.rewind().map_err(file_error)?;
+    let mut writer = output_file(destination, FileMode::New)?;
+    std::io::copy(source, &mut writer).map_err(file_error)?;
+    finish_file(writer, destination, FileMode::New)
+}
+
+pub(crate) fn csv_record<'a>(
     out: &mut impl Write,
     fields: impl IntoIterator<Item = Option<&'a str>>,
 ) -> Result<()> {

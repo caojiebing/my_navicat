@@ -86,6 +86,12 @@ pub struct ConnectionConfig {
     pub tls: TlsMode,
     #[serde(default)]
     pub ca_certificate: String,
+    #[serde(default)]
+    pub client_certificate: String,
+    #[serde(default)]
+    pub client_key: String,
+    #[serde(default)]
+    pub ssh: Option<crate::tunnel::Ssh>,
     pub group: String,
 }
 
@@ -118,10 +124,22 @@ impl ConnectionConfig {
                 format!("此数据库连接使用 {charset} 字符集"),
             ));
         }
+        if let Some(ssh) = &self.ssh {
+            ssh.validate(&self.host)?;
+        }
         self.validate_tls()
     }
 
     pub fn validate_tls(&self) -> Result<()> {
+        if matches!(self.tls, TlsMode::Verify)
+            && self.engine != Engine::SqlServer
+            && (self.client_certificate.is_empty() != self.client_key.is_empty())
+        {
+            return Err(AppError::new(
+                ErrorKind::Validation,
+                "客户端证书与私钥路径需要同时填写",
+            ));
+        }
         if matches!(self.tls, TlsMode::TrustServerCertificate) && self.engine != Engine::SqlServer {
             return Err(AppError::new(
                 ErrorKind::Validation,

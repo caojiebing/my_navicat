@@ -248,6 +248,7 @@ impl Column {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TablePage {
+    pub field_types: Vec<String>,
     pub sql_columns: Vec<crate::row_sql::SqlColumn>,
     pub engine: Engine,
     pub columns: Vec<String>,
@@ -368,7 +369,7 @@ pub async fn delete_row(
         .iter()
         .map(|value| Some(value.as_str()))
         .collect::<Vec<_>>();
-    write_one(driver, engine, &query, &parameters).await
+    write_batch(driver, engine, &[(query, parameters)]).await
 }
 
 pub fn text_equals(engine: Engine, projection: &str, parameter: usize) -> String {
@@ -420,11 +421,12 @@ pub fn key_predicates(
         .join(" AND "))
 }
 
-pub async fn write_one(
+pub type Statement<'a> = (String, Vec<Option<&'a str>>);
+
+pub async fn write_batch(
     driver: &mut Driver,
     engine: Engine,
-    query: &str,
-    parameters: &[Option<&str>],
+    statements: &[Statement<'_>],
 ) -> Result<()> {
     driver
         .execute_fixed(if engine == Engine::SqlServer {
@@ -433,7 +435,41 @@ pub async fn write_one(
             "BEGIN"
         })
         .await?;
-    let affected = match driver {
+    for (query, parameters) in statements {
+        let affected = execute_change(driver, query, parameters).await;
+        if matches!(affected, Ok(1)) {
+            continue;
+        }
+        let _ = driver
+            .execute_fixed(if engine == Engine::SqlServer {
+                "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"
+            } else {
+                "ROLLBACK"
+            })
+            .await;
+        return affected.and_then(|count| {
+            Err(database_error(if count == 0 {
+                "记录已变化、已删除或值未变化，请刷新后重试"
+            } else {
+                "操作影响了多条记录，已回滚"
+            }))
+        });
+    }
+    driver
+        .execute_fixed(if engine == Engine::SqlServer {
+            "COMMIT TRANSACTION"
+        } else {
+            "COMMIT"
+        })
+        .await
+}
+
+async fn execute_change(
+    driver: &mut Driver,
+    query: &str,
+    parameters: &[Option<&str>],
+) -> Result<u64> {
+    match driver {
         Driver::Mysql(conn) => {
             let mut statement = sqlx::query(query);
             for param in parameters {
@@ -482,35 +518,16 @@ pub async fn write_one(
             }
             .await
         }
-    };
-    if matches!(affected, Ok(1)) {
-        return driver
-            .execute_fixed(if engine == Engine::SqlServer {
-                "COMMIT TRANSACTION"
-            } else {
-                "COMMIT"
-            })
-            .await;
     }
-    let _ = driver
-        .execute_fixed(if engine == Engine::SqlServer {
-            "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"
-        } else {
-            "ROLLBACK"
-        })
-        .await;
-    affected.and_then(|count| {
-        Err(database_error(if count == 0 {
-            "记录已变化、已删除或值未变化，请刷新后重试"
-        } else {
-            "操作影响了多条记录，已回滚"
-        }))
-    })
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GridOptions {
+    #[serde(default)]
+    pub filters: Vec<GridFilter>,
+    #[serde(default)]
+    pub sorts: Vec<GridSort>,
     pub filter: Option<GridFilter>,
     pub sort: Option<GridSort>,
 }
@@ -518,6 +535,8 @@ pub struct GridOptions {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GridFilter {
+    #[serde(default)]
+    or: bool,
     column: String,
     operator: FilterOperator,
     value: String,
@@ -528,6 +547,7 @@ pub struct GridFilter {
 enum FilterOperator {
     Contains,
     Equals,
+    NotEquals,
     IsNull,
     IsNotNull,
 }
@@ -553,30 +573,49 @@ pub fn grid_clauses<'a>(
     };
     let mut params = Vec::new();
     let mut condition = String::new();
-    if let Some(filter) = &options.filter {
+    if options.filters.len() + usize::from(options.filter.is_some()) > 32
+        || options.sorts.len() + usize::from(options.sort.is_some()) > 32
+    {
+        return Err(invalid("筛选和排序分别最多支持 32 项"));
+    }
+    for filter in options.filter.iter().chain(&options.filters) {
         let column = find(&filter.column)?;
         let quoted = ident(engine, &column.name);
         let predicate = match filter.operator {
             FilterOperator::IsNull => format!("{quoted} IS NULL"),
             FilterOperator::IsNotNull => format!("{quoted} IS NOT NULL"),
-            FilterOperator::Equals | FilterOperator::Contains => {
+            FilterOperator::Equals | FilterOperator::NotEquals | FilterOperator::Contains => {
                 if filter.value.chars().count() > 1024 {
                     return Err(invalid("筛选值最多输入 1024 个字符"));
                 }
                 params.push(filter.value.as_str());
                 let projection = column.projection(engine, false);
+                let n = params.len();
                 match (&filter.operator, engine) {
-                    (FilterOperator::Equals, _) => text_equals(engine, &projection, 1),
+                    (FilterOperator::Equals, _) => text_equals(engine, &projection, n),
+                    (FilterOperator::NotEquals, _) => format!("({quoted} IS NULL OR NOT ({}))", text_equals(engine, &projection, n)),
                     (_, Engine::Mysql) => format!("LOCATE(CAST(? AS BINARY), CAST({projection} AS BINARY)) > 0"),
-                    (_, Engine::Postgres) => format!("strpos({projection}, $1::text) > 0"),
-                    (_, Engine::SqlServer) => format!("CHARINDEX(@P1 COLLATE Latin1_General_100_BIN2, {projection} COLLATE Latin1_General_100_BIN2) > 0"),
+                    (_, Engine::Postgres) => format!("strpos({projection}, ${n}::text) > 0"),
+                    (_, Engine::SqlServer) => format!("CHARINDEX(@P{n} COLLATE Latin1_General_100_BIN2, {projection} COLLATE Latin1_General_100_BIN2) > 0"),
                 }
             }
         };
-        condition = format!(" WHERE {predicate}");
+        condition = if condition.is_empty() {
+            predicate
+        } else {
+            let join = if filter.or { "OR" } else { "AND" };
+            format!("({condition} {join} {predicate})")
+        };
     }
     let mut sort = Vec::new();
-    if let Some(choice) = &options.sort {
+    if !condition.is_empty() {
+        condition.insert_str(0, " WHERE ");
+    }
+    let mut ordered = std::collections::HashSet::new();
+    for choice in options.sort.iter().chain(&options.sorts) {
+        if !ordered.insert(&choice.column) {
+            return Err(invalid("排序字段不能重复"));
+        }
         let column = find(&choice.column)?;
         let direction = if choice.descending { "DESC" } else { "ASC" };
         let value = if column.unsupported
@@ -592,11 +631,7 @@ pub fn grid_clauses<'a>(
     }
     sort.extend(primary.iter().filter_map(|&index| {
         let name = &columns[index].name;
-        if options
-            .sort
-            .as_ref()
-            .is_some_and(|choice| &choice.column == name)
-        {
+        if ordered.contains(name) {
             return None;
         }
         Some(ident(engine, name))
@@ -702,6 +737,10 @@ pub async fn read_grid(
         }
     }
     Ok(TablePage {
+        field_types: columns
+            .iter()
+            .map(|column| column.data_type.clone())
+            .collect(),
         engine,
         sql_columns: columns
             .iter()
@@ -725,4 +764,78 @@ pub async fn read_grid(
         shortened,
         row_keys,
     })
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+
+    fn field(name: &str) -> Column {
+        Column {
+            name: name.into(),
+            native_type: "varchar".into(),
+            data_type: "varchar".into(),
+            nullable: true,
+            default_value: None,
+            comment: None,
+            definition: String::new(),
+            primary: None,
+            generated: false,
+            identity: false,
+            unsupported: false,
+        }
+    }
+
+    #[test]
+    fn filters_bind_values_in_order_and_keep_primary_tiebreakers() {
+        let columns = [field("id"), field("name"), field("city")];
+        let options = serde_json::from_value(serde_json::json!({
+            "filters": [
+                {"column":"name","operator":"equals","value":"a'b"},
+                {"column":"city","operator":"isNull","value":"","or":true},
+                {"column":"city","operator":"contains","value":"%_"},
+                {"column":"name","operator":"notEquals","value":"other"}
+            ],
+            "sorts": [{"column":"city","descending":true},{"column":"name","descending":false}]
+        }))
+        .unwrap();
+        for engine in [Engine::Postgres, Engine::Mysql, Engine::SqlServer] {
+            let (condition, order, args) =
+                grid_clauses(engine, &columns, &[0, 1], &options).unwrap();
+            assert_eq!(args, ["a'b", "%_", "other"]);
+            assert!(!condition.contains("a'b"));
+            assert!(condition.contains(" IS NULL) AND "));
+            assert!(condition.contains("IS NULL OR NOT"));
+            match engine {
+                Engine::Postgres => {
+                    assert!(condition.contains("$2::text") && condition.contains("$3::text"))
+                }
+                Engine::Mysql => assert_eq!(condition.matches('?').count(), 3),
+                Engine::SqlServer => {
+                    assert!(condition.contains("@P2 ") && condition.contains("@P3)"))
+                }
+            }
+            assert_eq!(
+                order,
+                format!(
+                    " ORDER BY {} DESC, {} ASC, {}",
+                    ident(engine, "city"),
+                    ident(engine, "name"),
+                    ident(engine, "id")
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_sorts_and_unknown_filters() {
+        let columns = [field("name")];
+        for input in [
+            serde_json::json!({"sorts":[{"column":"name","descending":true},{"column":"name","descending":false}]}),
+            serde_json::json!({"filter":{"column":"gone","operator":"equals","value":"x"}}),
+        ] {
+            let options = serde_json::from_value(input).unwrap();
+            assert!(grid_clauses(Engine::Mysql, &columns, &[], &options).is_err());
+        }
+    }
 }

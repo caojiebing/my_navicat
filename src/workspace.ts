@@ -1,10 +1,11 @@
 import { defineStore } from 'pinia'
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch, onScopeDispose } from 'vue'
+import { tasks } from './backup'
 import { desktop } from './desktop'
 import {
   engineKinds, failure, kinds, nodeId,
   type CatalogNode, type CatalogRequest, type Draft, type Failure,
-  type Profile, type QueryHistoryItem, type QueryTabState, type Settings, type TreeRow, type WorkspaceTab,
+  type Profile, type QueryHistoryItem, type SavedQuery, type QueryTabState, type Settings, type TreeRow, type WorkspaceTab,
 } from './model'
 
 type ConnectionState = 'connecting' | 'online' | 'offline' | 'failed'
@@ -19,6 +20,7 @@ export const useWorkspace = defineStore('workspace', () => {
   const connectionErrors = reactive<Record<string, Failure>>({})
   const pending = reactive<Record<string, string>>({})
   const childrenCache = reactive<Record<string, CatalogNode[]>>({})
+  const infoErrors = reactive<Record<string, Failure>>({})
   const catalogErrors = reactive<Record<string, Failure>>({})
   const requests = reactive<Record<string, string>>({})
   const expanded = reactive(new Set<string>())
@@ -27,8 +29,87 @@ export const useWorkspace = defineStore('workspace', () => {
   const filter = ref('')
   const tabs = ref<WorkspaceTab[]>([])
   const closed = ref<WorkspaceTab[]>([])
+  const diagrams = ref<Record<string,Record<string,{x:number;y:number}>>>({})
   const queryHistory = ref<QueryHistoryItem[]>([])
+  const savedQueries = ref<SavedQuery[]>([])
+  const recordHistory = ref(true)
+  const libraryError = ref('')
+  const split = ref('')
   const active = ref('')
+  const layout = computed(() => tabs.value.filter(t => t.query?.sql.trim()).map(t => ({
+    pinned: !!t.pinned, split: t.node.id === split.value, active: t.node.id === active.value,
+  })))
+  watch(() => tabs.value.map(t => t.node.id), ids => {
+    if (!ids.includes(split.value)) split.value = ''
+  })
+  const drafts = computed(() => tabs.value.flatMap(tab => tab.query?.sql.trim() ? [
+    { profileId: tab.query.profileId, database: tab.query.database, sql: tab.query.sql },
+  ] : []))
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let writing = Promise.resolve()
+  let libraryReady = false
+  let revision = 0
+  let written = 0
+
+  function flushLibrary() {
+    clearTimeout(timer)
+    if (!libraryReady) return Promise.resolve()
+    writing = writing.then(async () => {
+      if (written === revision) return
+      const version = revision
+      try {
+        await desktop.saveLibrary(JSON.stringify({
+          version: 1, diagrams: diagrams.value, backups: tasks.value.map(({ id, database, time, last }) => ({ id, database, time, last })), layout: layout.value, drafts: drafts.value, history: queryHistory.value,
+          saved: savedQueries.value, record: recordHistory.value,
+        }))
+        written = version
+        libraryError.value = ''
+      } catch (cause) {
+        libraryError.value = '查询库保存失败 · ' + failure(cause).message
+      }
+    })
+    return writing
+  }
+  watch([drafts, diagrams, tasks, layout, queryHistory, savedQueries, recordHistory], () => {
+    if (!libraryReady) return
+    revision++
+    clearTimeout(timer)
+    timer = setTimeout(flushLibrary, 500)
+  }, { deep: true, flush: 'sync' })
+  onScopeDispose(() => clearTimeout(timer))
+
+  async function restoreLibrary() {
+    try {
+      const raw = await desktop.loadLibrary()
+      if (raw) {
+        const data = JSON.parse(raw)
+        if (data.version !== 1 || ![data.saved, data.history, data.drafts].every(items =>
+          Array.isArray(items) && items.every(q => typeof q.sql === 'string' && typeof q.profileId === 'string' && typeof q.database === 'string'))) {
+          throw new Error('文件格式无效')
+        }
+        if (Array.isArray(data.backups)) tasks.value = data.backups.filter((t: unknown) =>
+          t && typeof t === 'object' && 'id' in t && typeof t.id === 'string' &&
+          'database' in t && typeof t.database === 'string' && 'time' in t && typeof t.time === 'string')
+        if (data.diagrams && typeof data.diagrams === 'object') diagrams.value = data.diagrams
+        queryHistory.value = data.history
+        savedQueries.value = data.saved
+        recordHistory.value = data.record !== false
+        let selected = ''
+        for (const [i,item] of data.drafts.entries()) {
+          openQuery(item)
+          const state = data.layout?.[i]
+          if (state?.pinned) tabs.value[tabs.value.length - 1].pinned = true
+          if (state?.split) split.value = active.value
+          if (state?.active) selected = active.value
+        }
+        if (selected) active.value = selected
+      }
+      libraryReady = true
+    } catch (cause) {
+      libraryError.value = '查询库读取失败，已暂停自动保存 · ' + failure(cause).message
+    }
+  }
+
   const profileIndex = computed(() => new Map(profiles.value.map(profile => [profile.id, profile])))
   const onlineCount = computed(() => profiles.value.filter(profile => states[profile.id] === 'online').length)
 
@@ -41,6 +122,7 @@ export const useWorkspace = defineStore('workspace', () => {
         settings.value = data.settings
         portable.value = data.portable
         for (const id of data.onlineIds ?? []) states[id] = 'online'
+        await restoreLibrary()
       } catch (error) {
         startupError.value = failure(error)
       }
@@ -97,6 +179,7 @@ export const useWorkspace = defineStore('workspace', () => {
     const result: TreeRow[] = []
     function append(node: CatalogNode, depth: number, showBranch: boolean) {
       const matches = showBranch || node.label.toLocaleLowerCase().includes(query)
+        || !!node.info?.comment?.toLocaleLowerCase().includes(query)
       const open = query ? true : isExpanded(node)
       const position = result.length
       result.push({ node, depth, open })
@@ -152,6 +235,18 @@ export const useWorkspace = defineStore('workspace', () => {
     })
   }
 
+  async function enrichTables(node: CatalogNode, list: CatalogNode[]) {
+    if (!node.profileId || !node.database || !list.length) return
+    try {
+      const rows = await desktop.tableInfo(node.profileId, node.database, node.schema ?? null)
+      if (childrenCache[node.id] !== list) return
+      const byName = new Map(rows.map(row => [row.name, row]))
+      for (const child of list) child.info = byName.get(child.label)
+    } catch (error) {
+      if (childrenCache[node.id] === list) infoErrors[node.id] = failure(error)
+    }
+  }
+
   async function load(node: CatalogNode, force = false) {
     const request = makeRequest(node)
     const id = node.profileId
@@ -162,7 +257,11 @@ export const useWorkspace = defineStore('workspace', () => {
     delete catalogErrors[node.id]
     try {
       const names = await desktop.catalog(id, request)
-      if (requests[node.id] === token) childrenCache[node.id] = resultNodes(node, names)
+      if (requests[node.id] === token) {
+        childrenCache[node.id] = resultNodes(node, names)
+        delete infoErrors[node.id]
+        if (node.level === 'category' && node.kind === 'table') void enrichTables(node, childrenCache[node.id])
+      }
     } catch (error) {
       if (requests[node.id] === token) catalogErrors[node.id] = failure(error)
     } finally {
@@ -209,7 +308,7 @@ export const useWorkspace = defineStore('workspace', () => {
       return parent.startsWith('[') && belongs(parent)
     }
     for (const key of expanded) if (belongs(key)) expanded.delete(key)
-    for (const record of [childrenCache, catalogErrors, requests]) {
+    for (const record of [childrenCache, catalogErrors, infoErrors, requests]) {
       for (const key of Object.keys(record)) if (belongs(key)) delete record[key]
     }
   }
@@ -235,7 +334,14 @@ export const useWorkspace = defineStore('workspace', () => {
     }
   }
 
+  function requireCleanProfile(id: string) {
+    if (tabs.value.some(tab => tab.node.profileId === id && (tab.pendingEdits || tab.savingEdits))) {
+      throw new Error('此连接有未提交的表数据，请先保存或放弃修改')
+    }
+  }
+
   async function disconnect(id: string) {
+    requireCleanProfile(id)
     await desktop.close(id)
     resetConnection(id)
   }
@@ -248,6 +354,7 @@ export const useWorkspace = defineStore('workspace', () => {
   }
 
   async function saveProfile(draft: Draft) {
+    if (draft.id) requireCleanProfile(draft.id)
     const profile = await desktop.save(draft)
     const index = profiles.value.findIndex(item => item.id === profile.id)
     if (index === -1) profiles.value.push(profile)
@@ -270,7 +377,9 @@ export const useWorkspace = defineStore('workspace', () => {
   }
 
   async function removeProfile(id: string) {
+    requireCleanProfile(id)
     await desktop.remove(id)
+    tasks.value = tasks.value.filter(task => task.id !== id)
     resetConnection(id)
     delete states[id]
     profiles.value = profiles.value.filter(item => item.id !== id)
@@ -311,10 +420,19 @@ export const useWorkspace = defineStore('workspace', () => {
   }
 
   function rememberQuery(query: QueryTabState) {
-    if (query.sql.length > 65536) return
-    const previous = queryHistory.value.filter(item =>
-      item.profileId !== query.profileId || item.database !== query.database || item.sql !== query.sql)
-    queryHistory.value = [{ ...query, id: crypto.randomUUID(), date: Date.now() }, ...previous].slice(0, 50)
+    if (!recordHistory.value || query.sql.length > 65536) return
+    const prior = queryHistory.value.find(item =>
+      item.profileId === query.profileId && item.database === query.database && item.sql === query.sql)
+    const id = prior?.id ?? crypto.randomUUID()
+    const item = { ...query, id, date: Date.now(), timings: prior?.timings ?? [] }
+    queryHistory.value = [item,...queryHistory.value.filter(q => q.id !== id)].slice(0, 50)
+    return id
+  }
+
+  function recordDuration(id: string, ms: number) {
+    if (!recordHistory.value || !Number.isFinite(ms) || ms < 0) return
+    const item = queryHistory.value.find(q => q.id === id)
+    if (item) item.timings = [ms,...(item.timings ?? [])].slice(0,20)
   }
 
   function openStructure(node: CatalogNode) {
@@ -325,10 +443,26 @@ export const useWorkspace = defineStore('workspace', () => {
     active.value = id
   }
 
-  function closeTabs(predicate: (tab: WorkspaceTab, index: number) => boolean) {
+  const closing = ref<string[]>([])
+  function confirmClose() {
+    const ids = new Set(closing.value)
+    closing.value = []
+    closeTabs(tab => ids.has(tab.node.id), true)
+  }
+
+  function closeTabs(predicate: (tab: WorkspaceTab, index: number) => boolean, discard = false) {
     const oldIndex = tabs.value.findIndex(tab => tab.node.id === active.value)
     const removed = tabs.value.filter(predicate)
     if (!removed.length) return
+    if (removed.some(tab => tab.savingEdits || (tab.pendingEdits && !discard))) {
+      closing.value = removed.map(tab => tab.node.id)
+      return
+    }
+    for (const tab of removed) {
+      delete tab.batchMode
+      delete tab.pendingEdits
+      delete tab.savingEdits
+    }
     closed.value = [...removed, ...closed.value].slice(0, 20)
     tabs.value = tabs.value.filter((tab, index) => !predicate(tab, index))
     if (!tabs.value.some(tab => tab.node.id === active.value)) {
@@ -339,16 +473,31 @@ export const useWorkspace = defineStore('workspace', () => {
   function reopen() {
     const tab = closed.value.shift()
     if (!tab) return
-    if (tab.query || tab.structure || tab.gridOptions) {
-      if (!tabs.value.some(item => item.node.id === tab.node.id)) tabs.value.push(tab)
+    if (tab.pinned || tab.query || tab.structure || tab.gridOptions) {
+      if (!tabs.value.some(item => item.node.id === tab.node.id)) {
+        if (tab.pinned) tabs.value.unshift(tab)
+        else tabs.value.push(tab)
+      }
+      if (tab.node.level === 'category') void load(tab.node)
       active.value = tab.node.id
     } else openTab(tab.node)
+  }
+
+  function togglePin(id: string) {
+    const tab = tabs.value.find(item => item.node.id === id)
+    if (!tab) return
+    tab.pinned = !tab.pinned
+    tabs.value.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
+  }
+
+  function closeUnpinned(from = 0, to = tabs.value.length) {
+    closeTabs((tab, index) => !tab.pinned && index >= from && index < to)
   }
 
   function moveTab(id: string, before: string) {
     if (id === before) return
     const source = tabs.value.find(tab => tab.node.id === id)
-    if (!source) return
+    if (!source || !!source.pinned !== !!tabs.value.find(tab => tab.node.id === before)?.pinned) return
     const order = tabs.value.filter(tab => tab.node.id !== id)
     const target = order.findIndex(tab => tab.node.id === before)
     if (target !== -1) order.splice(target, 0, source)
@@ -366,11 +515,11 @@ export const useWorkspace = defineStore('workspace', () => {
   }
 
   return {
-    queryHistory, rememberQuery,
-    profiles, settings, portable, started, startupError, states, connectionErrors, pending, catalogErrors,
-    requests, selected, focused, filter, tree, tabs, closed, active, activeTab, currentNode,
+    diagrams, queryHistory, rememberQuery, recordDuration, savedQueries, recordHistory, libraryError, flushLibrary,
+    profiles, settings, portable, started, startupError, states, connectionErrors, pending, catalogErrors, infoErrors,
+    requests, selected, focused, filter, tree, tabs, closed, active, split, activeTab, currentNode,
     profileIndex, onlineCount, initialize, connection, categories, children, select, load, refresh, setExpanded,
     isExpanded, findNode, open, disconnect, saveProfile, copyProfile, removeProfile, moveProfile,
-    openTab, openQuery, openStructure, closeTabs, reopen, moveTab, applySettings,
+    openTab, openQuery, openStructure, closeTabs, closing, confirmClose, reopen, togglePin, closeUnpinned, moveTab, applySettings,
   }
 })

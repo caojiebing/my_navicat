@@ -2,6 +2,7 @@
 
 mod batches;
 mod dataset;
+mod design;
 mod driver;
 mod export;
 #[cfg(test)]
@@ -9,10 +10,13 @@ mod live_tests;
 mod metadata;
 mod model;
 mod query;
+mod query_library;
 mod row_edit;
 mod row_sql;
 mod session;
 mod store;
+mod tunnel;
+mod visual;
 
 use std::{io::Read, path::PathBuf, sync::Mutex};
 use tauri::{ipc::JavaScriptChannelId, Manager, State, WebviewWindow};
@@ -27,6 +31,8 @@ use session::{limited, lock, Session, Sessions, TaskRegistry};
 use store::{password, Store};
 
 struct Workspace {
+    folder: PathBuf,
+    csv: Mutex<std::collections::HashMap<Uuid, std::sync::Arc<Mutex<std::fs::File>>>>,
     store: Mutex<Store>,
     sessions: Sessions,
     tasks: TaskRegistry,
@@ -175,6 +181,16 @@ async fn load_table_page(
 }
 
 #[tauri::command]
+async fn save_table_rows(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    table: Relation,
+    edits: Vec<row_edit::RowEdit>,
+) -> Result<()> {
+    state.sessions.ready(id)?.save_rows(&table, &edits).await
+}
+
+#[tauri::command]
 async fn save_table_row(
     state: State<'_, Workspace>,
     id: Uuid,
@@ -190,18 +206,120 @@ async fn load_table_ddl(state: State<'_, Workspace>, id: Uuid, table: Relation) 
 }
 
 #[tauri::command]
+async fn load_query_library(state: State<'_, Workspace>) -> Result<Option<String>> {
+    query_library::read(&state.folder)
+}
+
+#[tauri::command]
+async fn save_query_library(state: State<'_, Workspace>, value: String) -> Result<()> {
+    query_library::write(&state.folder, &value)
+}
+
+#[tauri::command]
+fn release_query_csv(state: State<Workspace>, id: Uuid) {
+    lock(&state.csv).remove(&id);
+}
+
+#[tauri::command]
+async fn export_full_query(
+    window: WebviewWindow,
+    state: State<'_, Workspace>,
+    id: Uuid,
+) -> Result<bool> {
+    let file = lock(&state.csv)
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| dataset::invalid("完整结果已释放"))?;
+    let Some(path) = pick_save_file(
+        &window,
+        "导出完整结果",
+        "DataPilot-query.csv",
+        "CSV 文件",
+        "csv",
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || export::copy_result_csv(&path, &mut lock(&file)))
+        .await
+        .map_err(export::file_error)??;
+    Ok(true)
+}
+
+#[tauri::command]
 async fn run_query(
     state: State<'_, Workspace>,
     id: Uuid,
     request_id: Uuid,
     database: String,
     sql: String,
+    plan: Option<bool>,
+    parameters: Option<Vec<String>>,
 ) -> Result<query::QueryResult> {
     let task = state.tasks.start(request_id)?;
+    let session = state.sessions.ready(id)?;
+    let mut result = if plan.unwrap_or(false) {
+        session.query_plan(&database, &sql, &task.cancel).await?
+    } else {
+        let values = parameters.unwrap_or_default();
+        if values.is_empty() {
+            session.query(&database, &sql, &task.cancel).await?
+        } else {
+            session
+                .query_mode(&database, &sql, &task.cancel, false, &values)
+                .await?
+        }
+    };
+    if result.error.is_none() {
+        for set in &mut result.sets {
+            if let Some(writer) = set.spool.take() {
+                if let Ok(file) = writer.into_inner() {
+                    let id = Uuid::new_v4();
+                    lock(&state.csv).insert(id, std::sync::Arc::new(Mutex::new(file)));
+                    set.csv_id = Some(id);
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn inspect_objects(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    table: Relation,
+    kind: String,
+) -> Result<Vec<dataset::TextRow>> {
+    state.sessions.ready(id)?.inspect(&table, &kind).await
+}
+#[tauri::command]
+fn visual_sql(state: State<Workspace>, id: Uuid, design: visual::VisualQuery) -> Result<String> {
+    visual::compile(state.sessions.ready(id)?.engine(), design)
+}
+
+#[tauri::command]
+fn design_sql(
+    state: State<Workspace>,
+    id: Uuid,
+    table: Relation,
+    change: design::Design,
+) -> Result<String> {
+    design::sql(state.sessions.ready(id)?.engine(), &table, change)
+}
+
+#[tauri::command]
+async fn load_table_info(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    database: String,
+    schema: Option<String>,
+) -> Result<Vec<metadata::TableInfo>> {
     state
         .sessions
         .ready(id)?
-        .query(&database, &sql, &task.cancel)
+        .table_info(&database, schema.as_deref())
         .await
 }
 
@@ -348,6 +466,30 @@ mod sql_file_tests {
 }
 
 #[tauri::command]
+async fn scheduled_backup(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    database: String,
+    request_id: Uuid,
+) -> Result<ExportResult> {
+    let task = state.tasks.start(request_id)?;
+    let session = state.sessions.ready(id)?;
+    let target = ExportTarget {
+        database,
+        table: None,
+    };
+    target.validate(session.engine())?;
+    let folder = state.folder.join("backups");
+    std::fs::create_dir_all(&folder).map_err(export::file_error)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(export::file_error)?
+        .as_secs();
+    let path = folder.join(format!("{stamp}-{}-{}", Uuid::new_v4(), target.filename()));
+    session.export(&target, &path, &task.cancel, |_| {}).await
+}
+
+#[tauri::command]
 async fn export_sql(
     state: State<'_, Workspace>,
     window: WebviewWindow,
@@ -460,6 +602,22 @@ async fn export_query_csv(
 }
 
 #[tauri::command]
+async fn save_diagram(window: WebviewWindow, svg: String) -> Result<bool> {
+    if svg.len() > query::MAX_SCRIPT_BYTES || !svg.starts_with("<svg ") {
+        return Err(dataset::invalid("关系图无效或超过 8 MiB"));
+    }
+    let Some(path) =
+        pick_save_file(&window, "导出关系图", "DataPilot-ER.svg", "SVG 图像", "svg").await?
+    else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || export::save_script(&path, &svg))
+        .await
+        .map_err(export::file_error)??;
+    Ok(true)
+}
+
+#[tauri::command]
 async fn save_sql_file(window: WebviewWindow, sql: String) -> Result<bool> {
     let Some(path) = pick_save_file(
         &window,
@@ -514,9 +672,11 @@ fn main() {
                 Some(folder) => folder,
                 None => app.path().app_local_data_dir()?,
             };
-            let store =
-                Store::open(folder).map_err(|error| std::io::Error::other(error.message))?;
+            let store = Store::open(folder.clone())
+                .map_err(|error| std::io::Error::other(error.message))?;
             app.manage(Workspace {
+                folder,
+                csv: Mutex::default(),
                 store: Mutex::new(store),
                 sessions: Sessions::default(),
                 tasks: TaskRegistry::default(),
@@ -537,6 +697,14 @@ fn main() {
             load_catalog,
             load_table_page,
             run_query,
+            load_query_library,
+            save_query_library,
+            release_query_csv,
+            export_full_query,
+            inspect_objects,
+            design_sql,
+            visual_sql,
+            load_table_info,
             load_structure,
             load_indexes,
             load_view_definition,
@@ -544,12 +712,15 @@ fn main() {
             load_query_columns,
             delete_table_row,
             save_table_row,
+            save_table_rows,
             row_sql::copy_row_sql,
             load_table_ddl,
             export_table_csv,
             export_query_csv,
+            save_diagram,
             save_sql_file,
             open_sql_file,
+            scheduled_backup,
             export_sql,
         ])
         .run(tauri::generate_context!());

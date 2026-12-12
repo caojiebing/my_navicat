@@ -25,11 +25,11 @@ interface Suggestion {
 const keywords = ('SELECT FROM WHERE AS DISTINCT JOIN LEFT RIGHT INNER OUTER ON AND OR NOT NULL IS IN BETWEEN LIKE ' +
   'GROUP BY HAVING ORDER ASC DESC UNION ALL EXISTS CASE WHEN THEN ELSE END WITH CAST CREATE ALTER TABLE VIEW ' +
   'INSERT INTO VALUES UPDATE SET DELETE DATABASE').split(' ')
-const functions = ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'COALESCE', 'NULLIF', 'LOWER', 'UPPER', 'ROUND']
+const functions = ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'COALESCE', 'NULLIF', 'LOWER', 'UPPER', 'ROUND', 'ABS', 'CAST', 'ROW_NUMBER', 'DENSE_RANK', 'RANK', 'LAG', 'LEAD']
 const dialect = {
-  mysql: { keywords: ['USE', 'LIMIT', 'OFFSET', 'SHOW', 'DESCRIBE'], functions: ['IFNULL', 'NOW', 'CONCAT'] },
-  postgres: { keywords: ['LIMIT', 'OFFSET', 'ILIKE', 'RETURNING'], functions: ['NOW', 'CONCAT', 'DATE_TRUNC'] },
-  sqlServer: { keywords: ['USE', 'TOP', 'OFFSET', 'FETCH', 'GO'], functions: ['ISNULL', 'GETDATE', 'DATEADD'] },
+  mysql: { keywords: ['USE', 'LIMIT', 'OFFSET', 'SHOW', 'DESCRIBE'], functions: ['IFNULL', 'NOW', 'CONCAT', 'DATE_FORMAT', 'GROUP_CONCAT', 'JSON_EXTRACT'] },
+  postgres: { keywords: ['LIMIT', 'OFFSET', 'ILIKE', 'RETURNING'], functions: ['NOW', 'CONCAT', 'DATE_TRUNC', 'STRING_AGG', 'TO_CHAR', 'JSONB_AGG'] },
+  sqlServer: { keywords: ['USE', 'TOP', 'OFFSET', 'FETCH', 'GO'], functions: ['ISNULL', 'GETDATE', 'DATEADD', 'DATEDIFF', 'STRING_AGG', 'TRY_CONVERT'] },
 }
 
 function item(kind: Kind, name: string, insert: string, detail: string, follow = false): Suggestion {
@@ -45,6 +45,8 @@ function sqlTemplates(engine: Engine): Suggestion[] {
     ['SELECT WHERE', '按条件查询', 'SELECT \${1:*}\nFROM \${2:表名}\nWHERE \${3:条件};'],
     ['SELECT TOP/LIMIT', '预览前 N 行', preview],
     ['SELECT COUNT', '统计记录数', 'SELECT COUNT(*)\nFROM \${1:表名};'],
+    ['SELECT GROUP BY', '分组统计', 'SELECT ${1:字段}, COUNT(*) AS total\nFROM ${2:表名}\nGROUP BY ${1:字段};'],
+    ['WITH', '公共表表达式', 'WITH ${1:cte} AS (\n  SELECT * FROM ${2:表名}\n)\nSELECT * FROM ${1:cte};'],
     ['SELECT JOIN', '关联两张表', 'SELECT \${1:a.*}\nFROM \${2:主表} AS a\nJOIN \${3:关联表} AS b ON \${4:a.id = b.id};'],
   ].map(([match, detail, insert]) => ({ ...item('template', match + ' · ' + detail, insert, '查询模板'), match }))
 }
@@ -203,7 +205,9 @@ export function createSqlSuggestions() {
         ...fieldItems,
         ...(!context.quote ? [...keywords, ...dialect[scope.engine].keywords].map(name => item('keyword', name, name, 'SQL 关键字')) : []),
         ...(!context.quote ? [...functions, ...dialect[scope.engine].functions].map(name =>
-          item('function', name, name + '(\${1:表达式})', 'SQL 函数')) : []),
+          item('function', name, name + (['NOW', 'GETDATE'].includes(name) ? '()'
+            : ['ROW_NUMBER', 'RANK', 'DENSE_RANK'].includes(name) ? '() OVER (ORDER BY \${1:字段})'
+              : name === 'CAST' ? '(${1:表达式} AS ${2:类型})' : '(${1:表达式})'), 'SQL 函数')) : []),
         ...(context.empty && !context.quote ? sqlTemplates(scope.engine) : []),
         ...(context.empty ? databaseNames(scope) : []),
       ]

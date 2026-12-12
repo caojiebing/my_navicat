@@ -136,6 +136,23 @@ function dismiss() {
         <p v-else-if="draft.config.tls === 'trustServerCertificate'" id="connection-trust-note" class="form-note muted">
           此模式跳过证书和主机名校验。仅用于已确认可信的服务器。
         </p>
+        <details v-if="engine !== 'sqlServer' && draft.config.tls === 'verify'" :open="!!profile?.clientCertificate">
+          <summary>客户端证书</summary>
+          <div class="form-grid">
+            <label>证书路径（PEM）<input v-model.trim="draft.config.clientCertificate" :required="!!draft.config.clientKey" /></label>
+            <label>私钥路径（PKCS#8）<input v-model.trim="draft.config.clientKey" :required="!!draft.config.clientCertificate" /></label>
+          </div>
+        </details>
+        <label class="ssh-check"><input type="checkbox" :checked="!!draft.config.ssh"
+          @change="draft.config.ssh = draft.config.ssh ? null : { host: '', user: '', port: 22 }" />SSH 隧道</label>
+        <template v-if="draft.config.ssh">
+          <div class="form-grid host-row">
+            <label>SSH 主机<input v-model.trim="draft.config.ssh.host" required /></label>
+            <label>SSH 端口<input v-model.number="draft.config.ssh.port" required type="number" min="1" max="65535" /></label>
+            <label>SSH 用户<input v-model.trim="draft.config.ssh.user" required /></label>
+          </div>
+          <p class="form-note muted">使用 Windows OpenSSH 已信任的主机及密钥。{{ draft.config.tls === 'verify' ? '数据库证书需匹配隧道地址 127.0.0.1。' : '请确认数据库端的加密设置。' }}</p>
+        </template>
       </fieldset>
       <div class="form-result" aria-live="polite">
         <span v-if="!enabled" class="muted">请从 DataPilot 桌面程序连接数据库。</span>
@@ -157,3 +174,8 @@ function dismiss() {
     </form>
   </AppDialog>
 </template>
+
+<style scoped>
+.ssh-check { display: flex; align-items: center; gap: 6px; margin-block: 8px; }
+summary { cursor: pointer; margin-bottom: 8px; }
+</style>

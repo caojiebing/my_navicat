@@ -141,3 +141,135 @@ it('keeps failed inline changes for retry and submits only changed fields', asyn
   expect(view.find('textarea').exists()).toBe(false)
   view.unmount()
 })
+
+it('validates the entire paste before opening a preview and retains failed changes', async () => {
+  const table = { database: 'lab', schema: null, name: 'demo' }
+  vi.spyOn(desktop, 'tablePage').mockResolvedValue({
+    columns: ['id', 'name', 'note'], rows: [['1', 'a', null], ['2', 'b', 'old']], keyColumns: ['id'],
+    rowKeys: [['1'], ['2']], hasNext: false, stableOrder: true, shortened: true,
+    editableColumns: ['id', 'name', 'note'], truncated: [[], [2]],
+  })
+  const save = vi.spyOn(desktop, 'saveRows').mockRejectedValueOnce(new Error('原值冲突')).mockResolvedValue(undefined)
+  const view = mount(TableData, { props: { profileId: 'lab', table, refreshKey: 0 } })
+  await flushPromises()
+  const paste = (text: string) => view.get('.data-scroll').trigger('paste', { clipboardData: { getData: () => text } })
+  await view.get('tbody td').trigger('mousedown', { button: 0 })
+  await paste('3')
+  expect(view.get('[role=alert]').text()).toContain('主键')
+  await view.findAll('tbody td')[1].trigger('mousedown', { button: 0 })
+  await paste('a\nb\nc')
+  expect(view.get('[role=alert]').text()).toContain('超出')
+  await paste('x\t1\ny\t2')
+  expect(view.get('[role=alert]').text()).toContain('截断')
+  expect(view.find('dialog').exists()).toBe(false)
+  await paste('x\ny\n')
+  expect(view.get('dialog').text()).toContain('2 处修改')
+  expect(save).not.toHaveBeenCalled()
+  await view.get('dialog .primary').trigger('click')
+  await flushPromises()
+  expect(view.get('dialog').text()).toContain('原值冲突')
+  expect(save).toHaveBeenCalledWith('lab', table, [
+    { mode: 'update', keyColumns: ['id'], key: ['1'], values: [{ column: 'name', previous: 'a', value: 'x' }] },
+    { mode: 'update', keyColumns: ['id'], key: ['2'], values: [{ column: 'name', previous: 'b', value: 'y' }] },
+  ])
+  await view.get('dialog .primary').trigger('click')
+  await flushPromises()
+  expect(view.find('dialog').exists()).toBe(false)
+  view.unmount()
+})
+
+it('combines filters, excludes NULL and adds or removes secondary sorts', async () => {
+  const table = { database: 'lab', schema: null, name: 'demo' }
+  const read = vi.spyOn(desktop, 'tablePage').mockResolvedValue({
+    columns: ['id', 'name'], rows: [['1', null]], hasNext: false, stableOrder: true, shortened: false,
+  })
+  const view = mount(TableData, { props: { profileId: 'lab', table, refreshKey: 0 } })
+  await flushPromises()
+  await view.get('[aria-label="按 id 排序"]').trigger('click')
+  await flushPromises()
+  const append = async () => {
+    await view.get('[aria-label="按 name 排序"]').trigger('click', { shiftKey: true })
+    await flushPromises()
+  }
+  await append()
+  expect(read.mock.lastCall?.[4]?.sorts?.map(item => item.column)).toEqual(['id', 'name'])
+  await append()
+  expect(read.mock.lastCall?.[4]?.sorts?.[1].descending).toBe(true)
+  await append()
+  expect(read.mock.lastCall?.[4]?.sort).toEqual({ column: 'id', descending: false })
+  await view.get('[aria-label="筛选整张表"]').trigger('click')
+  await view.get('dialog input').setValue('1')
+  await view.findAll('dialog button').find(b => b.text() === '添加条件')!.trigger('click')
+  await view.get('[aria-label="组合方式"]').setValue('true')
+  await view.findAll('dialog input')[1].setValue('2')
+  await view.get('dialog form').trigger('submit')
+  await flushPromises()
+  await view.findAll('tbody td')[1].trigger('contextmenu')
+  await view.findAll('[role=menuitem]').find(b => b.text() === '排除当前值')!.trigger('click')
+  await flushPromises()
+  expect(read.mock.lastCall?.[4]?.filters).toEqual([
+    { column: 'id', operator: 'contains', value: '1' },
+    { column: 'id', operator: 'contains', value: '2', or: true },
+    { column: 'name', operator: 'isNotNull', value: '' },
+  ])
+  view.unmount()
+})
+
+it('stages edits by row, undoes and redoes, and retries with original values', async () => {
+  const table = { database: 'lab', schema: null, name: 'demo' }
+  vi.spyOn(desktop, 'tablePage').mockResolvedValue({
+    columns: ['id', 'note'], rows: [['1', null], ['2', 'old']], keyColumns: ['id'],
+    rowKeys: [['1'], ['2']], hasNext: false, stableOrder: true, shortened: false, editableColumns: ['id', 'note'],
+  })
+  const save = vi.spyOn(desktop, 'saveRows').mockRejectedValueOnce(new Error('原值冲突')).mockResolvedValue(undefined)
+  const view = mount(TableData, { props: { profileId: 'lab', table, refreshKey: 0 } })
+  await flushPromises()
+  await view.findAll('button').find(b => b.text() === '批量编辑')!.trigger('click')
+  await view.get('tbody td').trigger('dblclick')
+  expect(view.find('textarea').exists()).toBe(false)
+  for (const i of [1, 3]) {
+    await view.findAll('tbody td')[i].trigger('dblclick')
+    await view.get('textarea').setValue(String(i))
+    await view.get('textarea').trigger('keydown', { key: 'Enter' })
+  }
+  expect(save).not.toHaveBeenCalled()
+  expect(view.findAll('.pending-cell')).toHaveLength(2)
+  await view.trigger('keydown', { key: 'z', ctrlKey: true })
+  expect(view.findAll('.pending-cell')).toHaveLength(1)
+  await view.trigger('keydown', { key: 'y', ctrlKey: true })
+  await view.trigger('keydown', { key: 's', ctrlKey: true })
+  await flushPromises()
+  expect(view.get('[role=alert]').text()).toContain('原值冲突')
+  expect(view.findAll('.pending-cell')).toHaveLength(2)
+  expect(save).toHaveBeenCalledWith('lab', table, [
+    { mode: 'update', keyColumns: ['id'], key: ['1'], values: [{ column: 'note', previous: null, value: '1' }] },
+    { mode: 'update', keyColumns: ['id'], key: ['2'], values: [{ column: 'note', previous: 'old', value: '3' }] },
+  ])
+  await view.trigger('keydown', { key: 's', ctrlKey: true })
+  await flushPromises()
+  expect(view.find('.pending-cell').exists()).toBe(false)
+  expect(view.emitted('pending')?.at(-1)).toEqual([false, false, false])
+  view.unmount()
+})
+
+it('stages a paste as a single undoable change and previews without submitting', async () => {
+  const table = {database:'db',name:'t',schema:null}
+  vi.spyOn(desktop,'tablePage').mockResolvedValue({
+    columns:['id','note'], rows:[['1','a'],['2','b']], keyColumns:['id'],rowKeys:[['1'],['2']],
+    hasNext:false,stableOrder:true,shortened:false,editableColumns:['note'],
+  })
+  const save = vi.spyOn(desktop,'saveRows')
+  const view = mount(TableData,{props:{profileId:'p',table,refreshKey:0}})
+  await flushPromises()
+  await view.findAll('button').find(b=>b.text()==='批量编辑')!.trigger('click')
+  await view.findAll('tbody td')[1].trigger('mousedown',{button:0})
+  await view.get('.data-scroll').trigger('paste',{clipboardData:{getData:()=> 'new1\nnew2'}})
+  expect(view.text()).toContain('new2')
+  await view.get('[aria-label="撤销"]').trigger('click')
+  expect(view.text()).not.toContain('new1')
+  await view.get('[aria-label="重做"]').trigger('click')
+  await view.get('[aria-label="查看待提交修改"]').trigger('click')
+  expect(view.get('dialog').text()).toContain('2 处修改')
+  expect(save).not.toHaveBeenCalled()
+  view.unmount()
+})

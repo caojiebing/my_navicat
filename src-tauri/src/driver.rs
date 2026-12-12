@@ -45,6 +45,11 @@ impl Driver {
                 if !database.is_empty() {
                     options = options.database(database);
                 }
+                if matches!(config.tls, TlsMode::Verify) && !config.client_certificate.is_empty() {
+                    options = options
+                        .ssl_client_cert(&config.client_certificate)
+                        .ssl_client_key(&config.client_key);
+                }
                 if let Some(file) = ca {
                     options = options.ssl_ca(file);
                 }
@@ -65,6 +70,11 @@ impl Driver {
                     .password(password)
                     .database(database)
                     .ssl_mode(mode);
+                if matches!(config.tls, TlsMode::Verify) && !config.client_certificate.is_empty() {
+                    options = options
+                        .ssl_client_cert(&config.client_certificate)
+                        .ssl_client_key(&config.client_key);
+                }
                 if let Some(file) = ca {
                     options = options.ssl_root_cert(file);
                 }

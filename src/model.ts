@@ -33,6 +33,7 @@ export type ExportProgress =
   | { phase: 'writing'; completedTables: number; totalTables: number; table: string; rows: number }
 
 export interface TablePage {
+  fieldTypes?: string[]
   engine?: Engine
   sqlColumns?: { name: string; primary: boolean; writable: boolean; binary: boolean; unsupported: boolean }[]
   columns: string[]
@@ -49,13 +50,21 @@ export interface TablePage {
 
 export interface GridFilter {
   column: string
-  operator: 'contains' | 'equals' | 'isNull' | 'isNotNull'
+  or?: boolean
+  operator: 'contains' | 'equals' | 'notEquals' | 'isNull' | 'isNotNull'
   value: string
 }
 
+export interface GridSort {
+  column: string
+  descending: boolean
+}
+
 export interface GridOptions {
+  filters?: GridFilter[]
+  sorts?: GridSort[]
   filter?: GridFilter
-  sort?: { column: string; descending: boolean }
+  sort?: GridSort
 }
 
 export interface RowValue {
@@ -97,12 +106,21 @@ export interface QueryTabState {
 }
 
 export interface QueryHistoryItem extends QueryTabState {
+  timings?: number[]
   id: string
   date: number
 }
 
+export interface SavedQuery extends QueryHistoryItem {
+  design?: import('./visual-query').VisualQuery
+  name: string
+  group: string
+}
+
 export interface QueryResult {
-  sets: Array<{ columns: string[]; rows: Array<Array<string | null>>; truncated: boolean }>
+  errorLine?: number | null
+  errorPosition?: number | null
+  sets: Array<{ columns: string[]; rows: Array<Array<string | null>>; truncated: boolean; csvId?: string | null; rowCount?: number }>
   affectedRows: number | null
   elapsedMs: number
   omitted: boolean
@@ -120,6 +138,9 @@ export interface ConnectionConfig {
   timeoutSeconds: number
   tls: TlsMode
   caCertificate: string
+  clientCertificate?: string
+  clientKey?: string
+  ssh?: { host: string; user: string; port: number } | null
   group: string
 }
 
@@ -174,7 +195,16 @@ export type CatalogRequest =
   | { level: 'schemas'; database: string }
   | { level: 'objects'; database: string; schema: string | null; kind: ObjectKind }
 
+export interface TableInfo {
+  name: string
+  rows: string | null
+  bytes: string | null
+  comment: string | null
+  created: string | null
+}
+
 export interface CatalogNode {
+  info?: TableInfo
   id: string
   level: 'group' | 'connection' | 'database' | 'schema' | 'category' | 'object' | 'query'
   label: string
@@ -193,6 +223,10 @@ export interface TreeRow {
 }
 
 export interface WorkspaceTab {
+  batchMode?: boolean
+  pendingEdits?: boolean
+  savingEdits?: boolean
+  pinned?: boolean
   node: CatalogNode
   title: string
   query?: QueryTabState
@@ -227,7 +261,7 @@ export function errorLabel(error: Failure) {
 export function newDraft(engine: Engine, profile?: Profile): Draft {
   if (profile) {
     const { id, hasPassword, ...config } = profile
-    return { id, config, password: null, savePassword: true }
+    return { id, config: { ...config, ssh: config.ssh ? { ...config.ssh } : config.ssh }, password: null, savePassword: true }
   }
   const defaults = engines[engine]
   return {

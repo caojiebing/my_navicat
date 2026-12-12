@@ -11,13 +11,16 @@ export function quoteIdentifier(engine: Engine, name: string) {
   return open + name.replaceAll(close, close + close) + close
 }
 
-export function createIndexSql(engine: Engine, table: Relation, name: string, columns: string[], unique: boolean) {
+export function createIndexSql(engine: Engine, table: Relation, name: string, columns: string[], unique: boolean, descending: string[] = [], include: string[] = []) {
   const label = name.trim()
   if (!label || /[\u0000-\u001f]/.test(label)) throw new Error('请输入有效的索引名。')
   if (!columns.length) throw new Error('请选择至少一个索引字段。')
   const quote = (part: string) => quoteIdentifier(engine, part)
   const target = [table.schema ?? table.database, table.name].map(quote).join('.')
-  return `CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${quote(label)} ON ${target} (${columns.map(quote).join(', ')});`
+  if (include.length && (engine === 'mysql' || include.some(col => columns.includes(col)))) throw new Error('包含字段无效')
+  const keys = columns.map(col => quote(col) + (descending.includes(col) ? ' DESC' : ''))
+  const extra = include.length ? ' INCLUDE (' + include.map(quote).join(', ') + ')' : ''
+  return `CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${quote(label)} ON ${target} (${keys.join(', ')})${extra};`
 }
 
 export function supportsTypeSize(engine: Engine, dataType: string) {

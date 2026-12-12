@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
 import { desktop } from '../desktop'
-import { errorLabel, failure, type Failure, type GridFilter, type GridOptions, type Relation, type TablePage } from '../model'
+import { errorLabel, failure, type Failure, type GridFilter, type GridOptions, type Relation, type RowEdit, type TablePage } from '../model'
 import AppIcon from './AppIcon.vue'
 import AppDialog from './AppDialog.vue'
-import ActionMenu, { type MenuItem } from './ActionMenu.vue'
+import DataGrid from './DataGrid.vue'
+import { parseGrid, gridText } from '../grid-text'
+import { type MenuItem } from './ActionMenu.vue'
+import { useGridDrafts } from '../grid-drafts'
+import FieldInput from './FieldInput.vue'
+import { validateJson } from '../field-input'
 import RowEditor from './RowEditor.vue'
 
-const props = defineProps<{ profileId: string; table: Relation; refreshKey: number; gridOptions?: GridOptions }>()
-const emit = defineEmits<{ structure: [] }>()
+const props = withDefaults(defineProps<{ profileId: string; table: Relation; refreshKey: number; active?: boolean; gridOptions?: GridOptions }>(), { active: true })
+const emit = defineEmits<{ structure: []; pending: [changed: boolean, saving: boolean, batch: boolean] }>()
 const result = ref<TablePage>()
 const page = ref(1)
 const size = ref(1000)
@@ -20,49 +25,61 @@ const deleting = ref(false)
 const deleteError = ref<Failure>()
 const rowEditor = ref<{ row?: number }>()
 const options = ref<GridOptions>(props.gridOptions ?? {})
-const filterDraft = ref<GridFilter>()
+const filterDraft = ref<GridFilter[]>()
+const contextColumn = ref<number>()
+const filters = computed(() => options.value.filters ?? (options.value.filter ? [options.value.filter] : []))
+const sorts = computed(() => options.value.sorts ?? (options.value.sort ? [options.value.sort] : []))
 const exporting = ref('')
 const notice = ref('')
 const actionError = ref<Failure>()
-const grid = ref<HTMLElement>()
-const scroll = ref(0)
-const height = 31
+const grid = ref<InstanceType<typeof DataGrid>>()
+const preview = ref<{ edits: RowEdit[]; rows: (string | null)[][] }>()
+const review = ref(false)
+const changes = computed(() => review.value ? edits().flatMap(edit =>
+  edit.values.map(v => [JSON.stringify(edit.key),v.column,v.previous ?? null,v.value])) : [])
+const pasteError = ref('')
 const landing = ref({ page: 1, size: 1000 })
 let request = 0
 
-const start = computed(() => Math.max(0, Math.floor(scroll.value / height) - 8))
-const shown = computed(() => result.value?.rows.slice(start.value, start.value + 100) ?? [])
-const top = computed(() => start.value * height)
-const bottom = computed(() => Math.max(0, (result.value?.rows.length ?? 0) - start.value - shown.value.length) * height)
 const offset = computed(() => (page.value - 1) * size.value)
 const selectedKey = computed(() => selected.value === undefined ? undefined : result.value?.rowKeys?.[selected.value])
 const selectedRow = computed(() => selected.value === undefined ? undefined : result.value?.rows[selected.value])
-const menu = ref<{ x: number; y: number }>()
-const draft = ref<{ row: number; column: number; cells: (string | null)[] }>()
+const { manual, draft, staged, count, changePage, dirty, canUndo, canRedo, history, stage, stageRows, clear, edits } = useGridDrafts(result)
 const saving = ref(false)
-const locked = computed(() => busy.value || !!draft.value)
-const ready = computed(() => !draft.value && !!result.value && !busy.value && !error.value)
+const discarding = ref(false)
+const pageLocked = computed(() => busy.value || saving.value || (manual.value ? !result.value?.stableOrder : !!draft.value))
+const locked = computed(() => busy.value || saving.value || !!draft.value || manual.value)
+const ready = computed(() => !locked.value && !!result.value && !error.value)
+const pending = computed(() => dirty.value || !!preview.value || !!rowEditor.value)
+watch([pending, saving, manual], ([changed, writing, batch]) => emit('pending', changed, writing, batch), { flush: 'sync' })
+watch(() => props.active, async active => {
+  if (active && (pending.value || manual.value)) {
+    await nextTick()
+    if (props.active) grid.value?.box?.focus({ preventScroll: true })
+  }
+})
+const visibleRows = computed(() => {
+  if (!staged.size) return result.value!
+  const data = result.value!
+  return { columns: data.columns, rows: data.rows.map((row, index) => staged.get(index) ?? row) }
+})
 const editable = computed(() => ready.value && !!selectedKey.value && result.value?.columns.some((column, index) =>
   result.value?.editableColumns?.includes(column) && !result.value?.truncated?.[selected.value!]?.includes(index)
 ))
-const operators = { contains: '包含', equals: '等于', isNull: '为 NULL', isNotNull: '不为 NULL' }
-const filterSummary = computed(() => {
-  const rule = options.value.filter
-  if (!rule) return ''
-  const label = rule.column + ' ' + operators[rule.operator]
-  if (rule.operator === 'isNull' || rule.operator === 'isNotNull') return label
-  return label + (rule.value ? ' ' + rule.value : ' 空字符串')
-})
-
-function openMenu(event: MouseEvent, index: number) {
-  if (!ready.value) return
-  selected.value = index
-  menu.value = { x: event.clientX, y: event.clientY }
+const operators = { contains: '包含', equals: '等于', notEquals: '排除', isNull: '为 NULL', isNotNull: '不为 NULL' }
+function description(rules: GridFilter[]) {
+  return rules.reduce((summary, rule, index) => {
+    const label = rule.column + ' ' + operators[rule.operator]
+    const text = ['isNull', 'isNotNull'].includes(rule.operator) ? label : label + ' ' + (rule.value || '空字符串')
+    return index ? '(' + summary + (rule.or ? ' 或 ' : ' 且 ') + text + ')' : text
+  }, '')
 }
+const filterSummary = computed(() => description(filters.value))
 
 const items = computed<MenuItem[]>(() => {
-  const data = result.value!
-  const index = selected.value!
+  if (!result.value || selected.value === undefined || !ready.value) return []
+  const data = result.value
+  const index = selected.value
   const columns = data.sqlColumns ?? []
   const complete = (i: number) => !data.truncated?.[index]?.includes(i)
   const keyed = !!selectedKey.value && columns.some(c => c.primary)
@@ -70,7 +87,19 @@ const items = computed<MenuItem[]>(() => {
     const indexes = columns.flatMap((c, i) => c.writable && !(update && c.primary) ? [i] : [])
     return indexes.length > 0 && indexes.every(complete)
   }
+  const col = contextColumn.value
+  const quick: MenuItem[] = []
+  if (col !== undefined) {
+    const cell = data.rows[index][col]
+    const disabled = !complete(col) || (cell?.length ?? 0) > 1024 || filters.value.length >= 32
+    for (const exclude of [false, true]) {
+      const operator = cell === null ? (exclude ? 'isNotNull' : 'isNull') : (exclude ? 'notEquals' : 'equals')
+      quick.push({ label: exclude ? '排除当前值' : '筛选当前值', icon: 'Filter', disabled,
+        action: () => filter([...filters.value, { column: data.columns[col], operator, value: cell ?? '' }]) })
+    }
+  }
   return [
+    ...quick,
     { label: '复制选中行', icon: 'Copy', action: () => copyRow() },
     { label: '复制为 INSERT 语句', icon: 'Plus', disabled: !canWrite(false), action: () => copyRow('INSERT') },
     { label: '复制为 UPDATE 语句', icon: 'Pencil', disabled: !keyed || !canWrite(true), action: () => copyRow('UPDATE') },
@@ -82,12 +111,13 @@ const items = computed<MenuItem[]>(() => {
 
 function writable(row: number, column: number) {
   const data = result.value
-  return data?.rowKeys?.[row] && data.editableColumns?.includes(data.columns[column]) &&
+  return data?.rowKeys?.[row] && !(manual.value && data.keyColumns?.includes(data.columns[column])) && data.editableColumns?.includes(data.columns[column]) &&
     !data.truncated?.[row]?.includes(column)
 }
 
 async function beginEdit(row: number, column: number) {
-  if (!ready.value || !result.value) return
+  if (!result.value || saving.value || busy.value || error.value || (!manual.value && draft.value)) return
+  if (manual.value && draft.value?.row !== row) stage()
   selected.value = row
   if (!writable(row, column)) {
     notice.value = selectedKey.value ? '该字段只读或内容已截断' : '缺少可用于编辑的完整主键'
@@ -95,11 +125,12 @@ async function beginEdit(row: number, column: number) {
   }
   notice.value = ''
   actionError.value = undefined
-  draft.value = { row, column, cells: [...result.value.rows[row]] }
+  if (draft.value?.row !== row) draft.value = { row, column, cells: [...(staged.get(row) ?? result.value.rows[row])] }
+  else draft.value.column = column
   await nextTick()
-  const input = grid.value?.querySelector<HTMLTextAreaElement>('textarea[data-column="' + column + '"]')
+  const input = grid.value?.box?.querySelector<HTMLElement>('[data-column="' + column + '"]')
   input?.focus()
-  input?.select()
+  if (input instanceof HTMLTextAreaElement) input.select()
 }
 
 function cancelEdit() {
@@ -109,22 +140,63 @@ function cancelEdit() {
   notice.value = ''
 }
 
+function leaveManual() {
+  if (saving.value) return
+  if (dirty.value) {
+    discarding.value = true
+    return
+  }
+  clear()
+  manual.value = false
+}
+
+function discardAll() {
+  clear()
+  discarding.value = manual.value = false
+  actionError.value = undefined
+}
+
+function undo(event: KeyboardEvent) {
+  if (!manual.value || saving.value || event.isComposing || !event.ctrlKey) return
+  const key = event.key.toLowerCase()
+  if (key !== 'z' && key !== 'y') return
+  event.preventDefault()
+  history(key === 'y' || event.shiftKey)
+  grid.value?.box?.focus()
+}
+
+function tabShortcut(event: KeyboardEvent) {
+  if (!props.active || !event.ctrlKey || event.defaultPrevented || document.querySelector('dialog[open]')) return
+  if (!(event.target instanceof HTMLElement && event.target.closest('[role="tablist"]'))) return
+  if (event.key.toLowerCase() === 's' && dirty.value) {
+    event.preventDefault()
+    void saveEdit()
+  } else undo(event)
+}
+
+function finishRow() {
+  if (!manual.value) return void saveEdit()
+  stage()
+  grid.value?.box?.focus()
+}
+
 async function saveEdit() {
-  const edit = draft.value
-  const data = result.value
-  const key = data?.rowKeys?.[edit?.row ?? -1]
-  if (!edit || !data || !key || saving.value) return
-  const values = edit.cells.flatMap((value, i) => {
-    const previous = data.rows[edit.row][i]
-    return value === previous ? [] : [{ column: data.columns[i], value, previous }]
-  })
-  if (!values.length) return cancelEdit()
-  saving.value = true
+  if (!result.value || saving.value || busy.value || (!draft.value && !manual.value)) return
   actionError.value = undefined
   try {
-    await desktop.saveRow(props.profileId, props.table, { mode: 'update', keyColumns: data.keyColumns ?? [], key, values })
-    draft.value = undefined
-    notice.value = '已保存记录'
+    const updates = edits()
+    if (!updates.length) return cancelEdit()
+    for (const update of updates) {
+      for (const change of update.values) {
+        validateJson(result.value.fieldTypes?.[result.value.columns.indexOf(change.column)], change.value, change.column)
+      }
+    }
+    saving.value = true
+    if (manual.value) await desktop.saveRows(props.profileId, props.table, updates)
+    else await desktop.saveRow(props.profileId, props.table, updates[0])
+    clear()
+    manual.value = false
+    notice.value = '已保存 ' + updates.length + ' 行'
     await load(page.value, size.value, true)
   } catch (cause) {
     actionError.value = failure(cause)
@@ -134,8 +206,8 @@ async function saveEdit() {
 }
 
 async function load(targetPage: number, targetSize = size.value, preserveScroll = false) {
-  if (targetPage < 1 || draft.value) return
-  menu.value = undefined
+  if (targetPage < 1 || preview.value || (manual.value ? pageLocked.value || targetPage === page.value : draft.value)) return
+  if (manual.value) stage()
   const token = ++request
   landing.value = { page: targetPage, size: targetSize }
   busy.value = true
@@ -143,19 +215,20 @@ async function load(targetPage: number, targetSize = size.value, preserveScroll 
   selected.value = undefined
   try {
     const settings = options.value
-    const data = await (settings.filter || settings.sort
+    const data = await (filters.value.length || sorts.value.length
       ? desktop.tablePage(props.profileId, props.table, targetPage, targetSize, settings)
       : desktop.tablePage(props.profileId, props.table, targetPage, targetSize))
     if (token !== request) return
-    if (!preserveScroll) {
-      if (grid.value) grid.value.scrollTop = 0
-      scroll.value = 0
-    }
+    if (manual.value) changePage(data)
+    if (!preserveScroll) grid.value?.resetScroll()
     result.value = data
     page.value = targetPage
     size.value = targetSize
   } catch (cause) {
-    if (token === request) error.value = failure(cause)
+    if (token === request) {
+      if (manual.value) actionError.value = failure(cause)
+      else error.value = failure(cause)
+    }
   } finally {
     if (token === request) busy.value = false
   }
@@ -183,28 +256,37 @@ function confirmDelete() {
   confirming.value = true
 }
 
+function newRule(): GridFilter {
+  return { column: result.value!.columns[0], operator: 'contains', value: '' }
+}
 function openFilter() {
-  if (!result.value) return
-  filterDraft.value = { ...(options.value.filter ?? { column: result.value.columns[0], operator: 'contains', value: '' }) }
+  filterDraft.value = filters.value.length ? filters.value.map(rule => ({ ...rule })) : [newRule()]
 }
 
-function filter(value?: GridFilter) {
-  options.value.filter = value
+function filter(rules: GridFilter[] = []) {
+  delete options.value.filter
+  delete options.value.filters
+  if (rules.length) delete rules[0].or
+  if (rules.length === 1) options.value.filter = rules[0]
+  else if (rules.length) options.value.filters = rules
   filterDraft.value = undefined
   void load(1)
 }
 
-function sort(column: string) {
-  const current = options.value.sort
-  options.value.sort = current?.column !== column
-    ? { column, descending: false }
-    : current.descending ? undefined : { column, descending: true }
+function sort(column?: string, append = false) {
+  const list = append ? [...sorts.value] : []
+  const index = list.findIndex(item => item.column === column)
+  const current = append ? list[index] : sorts.value.length === 1 ? sorts.value[0] : undefined
+  if (column && current?.column !== column) {
+    if (list.length >= 32) { notice.value = '最多支持 32 个排序字段'; return }
+    list.push({ column, descending: false })
+  } else if (current && !current.descending) list[append ? index : 0] = { ...current, descending: true }
+  else if (index >= 0) list.splice(index, 1)
+  delete options.value.sort
+  delete options.value.sorts
+  if (list.length === 1) options.value.sort = list[0]
+  else if (list.length) options.value.sorts = list
   void load(1)
-}
-
-function sortOrder(column: string) {
-  const choice = options.value.sort
-  if (choice?.column === column) return choice.descending ? 'descending' : 'ascending'
 }
 
 function editRow(index = selected.value) {
@@ -225,8 +307,7 @@ async function copyRow(kind?: 'INSERT' | 'UPDATE' | 'SELECT') {
   actionError.value = undefined
   try {
     const text = kind ? await desktop.rowSql(props.table, result.value, selected.value, kind)
-      : selectedRow.value.map(cell => cell !== null && /["\t\r\n]/.test(cell)
-      ? '"' + cell.replaceAll('"', '""') + '"' : cell ?? '').join('\t')
+      : gridText([selectedRow.value])
     await navigator.clipboard.writeText(text)
     notice.value = kind ? '已复制 ' + kind + ' 语句' : '已复制记录'
   } catch (cause) {
@@ -251,19 +332,96 @@ async function exportCsv() {
   }
 }
 
+function preparePaste(row: number, col: number, text: string) {
+  const data = result.value
+  if (!data || busy.value || saving.value || draft.value || error.value) return
+  notice.value = pasteError.value = ''
+  actionError.value = undefined
+  try {
+    const batch = new Map<number,(string|null)[]>()
+    const cells = parseGrid(text)
+    if (row + cells.length > data.rows.length || col + cells[0].length > data.columns.length) {
+      throw new Error('粘贴范围超出当前页的已有行或字段')
+    }
+    const edits: RowEdit[] = []
+    const rows: (string | null)[][] = []
+    cells.forEach((values, i) => {
+      const r = row + i
+      const number = String(offset.value + r + 1)
+      const key = data.rowKeys?.[r]
+      if (!key?.length) throw new Error('第 ' + number + ' 行缺少完整主键')
+      const changes = values.flatMap((value, j) => {
+        const c = col + j
+        const column = data.columns[c]
+        if (!writable(r, c) || data.keyColumns?.includes(column)) {
+          throw new Error('第 ' + number + ' 行的 ' + column + ' 是主键、只读或已截断，无法粘贴')
+        }
+        validateJson(data.fieldTypes?.[c], value, column)
+        const previous = (staged.get(r) ?? data.rows[r])[c]
+        if (previous === value) return []
+        if (manual.value) {
+          if (!batch.has(r)) batch.set(r,[...(staged.get(r) ?? data.rows[r])])
+          batch.get(r)![c] = value
+        }
+        rows.push([number, column, previous, value])
+        return [{ column, value, previous }]
+      })
+      if (changes.length) edits.push({ mode: 'update', keyColumns: data.keyColumns ?? [], key, values: changes })
+    })
+    if (batch.size) stageRows(batch)
+    else if (edits.length) preview.value = { edits, rows }
+    else notice.value = '没有数据变化'
+  } catch (cause) {
+    actionError.value = failure(cause)
+  }
+}
+
+async function commitPaste() {
+  if (!preview.value || saving.value) return
+  const { edits } = preview.value
+  saving.value = true
+  pasteError.value = ''
+  try {
+    await desktop.saveRows(props.profileId, props.table, edits)
+    preview.value = undefined
+    notice.value = '已更新 ' + edits.length + ' 行'
+    await load(page.value, size.value, true)
+  } catch (cause) {
+    pasteError.value = failure(cause).message
+  } finally {
+    saving.value = false
+  }
+}
+
 function cancelExport() {
   if (exporting.value) void desktop.cancel(exporting.value).catch(cause => { actionError.value = failure(cause) })
 }
 
-watch(() => props.refreshKey, () => { void load(page.value) }, { immediate: true })
-onScopeDispose(() => { request++ })
+watch(() => props.refreshKey, () => {
+  if (props.active !== false) void load(page.value)
+}, { immediate: true })
+window.addEventListener('keydown', tabShortcut)
+onScopeDispose(() => {
+  window.removeEventListener('keydown', tabShortcut)
+  request++
+})
 </script>
 
 <template>
-  <div class="table-data" @keydown.ctrl.s.prevent.stop="saveEdit" @keydown.esc="draft && cancelEdit()">
-    <ActionMenu v-if="menu" v-bind="menu" :items="items" @close="menu = undefined" />
+  <div class="table-data" @keydown="undo" @keydown.ctrl.s.prevent.stop="saveEdit" @keydown.esc="draft && cancelEdit()">
     <div class="object-actions table-page-tools">
-      <template v-if="draft">
+      <template v-if="manual">
+        <button type="button" class="button primary" :disabled="saving || busy || !dirty" @click="saveEdit">
+          <AppIcon :name="saving ? 'LoaderCircle' : 'Save'" />{{ saving ? '正在提交' : '提交修改' }}
+        </button>
+        <button class="icon-button" title="查看待提交修改" aria-label="查看待提交修改" :disabled="saving || busy || !dirty" @click="review = true"><AppIcon name="Eye" /></button>
+        <button class="icon-button" title="撤销 (Ctrl+Z)" aria-label="撤销" :disabled="saving || !canUndo" @click="history(false)"><AppIcon name="Undo2" /></button>
+        <button class="icon-button" title="重做 (Ctrl+Y)" aria-label="重做" :disabled="saving || !canRedo" @click="history(true)"><AppIcon name="Redo2" /></button>
+        <button v-if="draft" class="button" title="将当前字段设为 NULL" :disabled="saving" @click="draft.cells[draft.column] = null">NULL</button>
+        <button class="button" :disabled="saving || busy" @click="leaveManual">{{ dirty ? '放弃修改' : '退出批量编辑' }}</button>
+        <span class="muted">{{ count ? count + ' 行已暂存' : '批量编辑' }}</span>
+      </template>
+      <template v-else-if="draft">
         <button class="icon-button" title="保存 (Ctrl+S)" aria-label="保存行内修改" :disabled="saving" @click="saveEdit">
           <AppIcon :name="saving ? 'LoaderCircle' : 'Save'" :class="{ spinning: saving }" />
         </button>
@@ -276,8 +434,10 @@ onScopeDispose(() => { request++ })
         @click="load(page)"><AppIcon name="RefreshCw" /></button>
       <button class="icon-button" type="button" title="查看表结构" aria-label="查看表结构"
         @click="emit('structure')"><AppIcon name="Columns3" /></button>
-      <button class="icon-button" type="button" title="筛选整张表" aria-label="筛选整张表" :aria-pressed="!!options.filter"
+      <button class="icon-button" type="button" title="筛选整张表" aria-label="筛选整张表" :aria-pressed="!!filters.length"
         :disabled="busy || !result" @click="openFilter"><AppIcon name="Filter" /></button>
+      <button class="button" type="button" :disabled="!ready || !result?.keyColumns?.length || !result.editableColumns?.length"
+        @click="manual = true; notice = ''">批量编辑</button>
       <button class="icon-button" type="button" title="新增记录" aria-label="新增记录"
         :disabled="!ready || !result?.insertable" @click="rowEditor = {}"><AppIcon name="Plus" /></button>
       <button class="icon-button" type="button" aria-label="编辑选中行"
@@ -291,6 +451,7 @@ onScopeDispose(() => { request++ })
       <button v-if="!exporting" class="icon-button" type="button" title="导出所有匹配行到 CSV" aria-label="导出表数据 CSV"
         :disabled="!ready" @click="exportCsv"><AppIcon name="Download" /></button>
       <button v-else class="icon-button" type="button" title="取消 CSV 导出" aria-label="取消 CSV 导出" @click="cancelExport"><AppIcon name="X" /></button>
+      <button v-if="sorts.length" class="icon-button" title="清除排序" aria-label="清除排序" :disabled="busy" @click="sort()"><AppIcon name="ArrowDownAZ" /></button>
       <button v-if="filterSummary" type="button" class="button active-filter" :title="'清除筛选 · ' + filterSummary"
         :disabled="busy" @click="filter()"><span>{{ filterSummary }}</span><AppIcon name="X" :size="13" /></button>
       </template>
@@ -311,44 +472,24 @@ onScopeDispose(() => { request++ })
       <button class="button" type="button" @click="load(landing.page, landing.size)">重试</button>
     </div>
 
-    <div ref="grid" class="object-scroll data-scroll" :aria-busy="busy"
-      @scroll.passive="scroll = ($event.currentTarget as HTMLElement).scrollTop">
-      <table v-if="result" class="object-table data-table" aria-label="表数据">
-        <thead><tr>
-          <th scope="col" class="data-row-number">行号</th>
-          <th v-for="column in result.columns" :key="column" scope="col" :title="column" :aria-sort="sortOrder(column)">
-            <button class="table-sort grid-sort" type="button" :disabled="locked" :aria-label="'按 ' + column + ' 排序'" @click="sort(column)">
-              <span>{{ column }}</span>
-              <AppIcon v-if="sortOrder(column)" :name="sortOrder(column) === 'descending' ? 'ArrowDown' : 'ArrowUp'" :size="13" />
-            </button>
-          </th>
-        </tr></thead>
-        <tbody>
-          <tr v-if="top" class="data-spacer" aria-hidden="true"><td :style="{ height: top + 'px' }" :colspan="result.columns.length + 1"></td></tr>
-          <tr v-for="(row, index) in shown" :key="offset + start + index"
-            :class="{ selected: selected === start + index }" @click="!draft && (selected = start + index)" @contextmenu.prevent="openMenu($event, start + index)">
-            <th scope="row" class="data-row-number">
-              <button class="data-pick-row" type="button" :aria-pressed="selected === start + index"
-                :aria-label="'选中第 ' + (offset + start + index + 1) + ' 行'"
-                :disabled="!!draft" @dblclick="editRow(start + index)">{{ offset + start + index + 1 }}</button>
-            </th>
-            <td v-for="(cell, column) in row" :key="column" @dblclick="beginEdit(start + index, column)">
-              <template v-if="draft?.row === start + index && writable(start + index, column)">
-                <span class="cell-measure" aria-hidden="true">{{ cell ?? 'NULL' }}</span>
-                <textarea v-model="draft.cells[column]" :data-column="column" rows="1" spellcheck="false"
-                  :aria-label="result.columns[column]" :disabled="saving" :class="{ changed: draft.cells[column] !== cell }"
-                  :placeholder="draft.cells[column] === null ? 'NULL' : ''" @focus="draft.column = column"
-                  @contextmenu.stop @keydown.enter.exact="!$event.isComposing && ($event.preventDefault(), saveEdit())" />
-              </template>
-              <span v-else-if="cell === null" class="muted data-null">NULL</span>
-              <span v-else :title="cell">{{ cell }}</span>
-            </td>
-          </tr>
-          <tr v-if="bottom" class="data-spacer" aria-hidden="true"><td :style="{ height: bottom + 'px' }" :colspan="result.columns.length + 1"></td></tr>
-        </tbody>
-      </table>
-      <p v-if="result && !result.rows.length" class="empty-rows">{{ options.filter ? '没有匹配的数据' : page === 1 ? '表中暂无数据' : '本页没有数据' }}</p>
-    </div>
+    <DataGrid v-if="result" ref="grid" label="表数据" :data="visibleRows" :offset="offset" :locked="busy || saving || !!draft" :disable-sort="locked"
+      :aria-busy="busy" editable :sorts="sorts" @context="contextColumn = $event" :actions="items" @sort="sort" @select="selected = $event"
+      @edit="beginEdit" @edit-row="editRow" @paste="preparePaste">
+      <template #cell="{ row, column, cell }">
+        <template v-if="draft?.row === row && writable(row, column)">
+          <span class="cell-measure" aria-hidden="true">{{ cell ?? 'NULL' }}</span>
+          <FieldInput v-model="draft.cells[column]" :type="result!.fieldTypes?.[column]" :name="result!.columns[column]" :data-column="column"
+            :aria-label="result!.columns[column]" :disabled="saving" :class="{ changed: draft.cells[column] !== cell }"
+            :placeholder="draft.cells[column] === null ? 'NULL' : ''" @focus="draft.column = column"
+            @contextmenu.stop @keydown.enter.exact="!$event.isComposing && ($event.preventDefault(), finishRow())" />
+        </template>
+        <span v-else-if="staged.has(row) && cell !== result!.rows[row][column]" class="pending-cell" :title="cell ?? 'NULL'">{{ cell ?? 'NULL' }}</span>
+        <span v-else-if="cell === null" class="muted data-null">NULL</span>
+        <span v-else :title="cell">{{ cell }}</span>
+      </template>
+      <p class="empty-rows">{{ filters.length ? '没有匹配的数据' : page === 1 ? '表中暂无数据' : '本页没有数据' }}</p>
+    </DataGrid>
+    <div v-else class="object-scroll" aria-busy="true"></div>
 
     <footer class="object-actions data-pager" aria-label="表数据分页">
       <span v-if="result" class="muted row-count">
@@ -363,30 +504,65 @@ onScopeDispose(() => { request++ })
           <option :value="1000">1000</option>
         </select>
       </label>
-      <button class="icon-button" type="button" aria-label="上一页" title="上一页" :disabled="locked || page <= 1"
+      <button class="icon-button" type="button" aria-label="上一页" title="上一页" :disabled="pageLocked || page <= 1"
         @click="load(page - 1)"><AppIcon name="ArrowLeft" /></button>
       <span class="page-number" aria-live="polite">第 {{ page }} 页</span>
-      <button class="icon-button" type="button" aria-label="下一页" title="下一页" :disabled="locked || !result?.hasNext"
+      <button class="icon-button" type="button" aria-label="下一页" title="下一页" :disabled="pageLocked || !result?.hasNext"
         @click="load(page + 1)"><AppIcon name="ArrowRight" /></button>
     </footer>
-    <AppDialog v-if="filterDraft && result" title="筛选表数据" compact @dismiss="filterDraft = undefined">
-      <form class="prompt-body" @submit.prevent="filter(filterDraft)">
-        <div class="form-grid">
-          <label>字段<select v-model="filterDraft.column"><option v-for="column in result.columns" :key="column">{{ column }}</option></select></label>
-          <label>条件<select v-model="filterDraft.operator"><option v-for="(name, key) in operators" :key="key" :value="key">{{ name }}</option></select></label>
+    <AppDialog v-if="discarding" title="放弃修改" compact @dismiss="discarding = false">
+      <div class="prompt-body">
+        <p>放弃当前表所有未提交的修改？</p>
+        <footer class="dialog-actions"><span class="spacer"></span>
+          <button class="button" autofocus @click="discarding = false">继续编辑</button>
+          <button class="button danger" @click="discardAll">放弃修改</button>
+        </footer>
+      </div>
+    </AppDialog>
+    <AppDialog v-if="filterDraft && result" title="筛选表数据" wide @dismiss="filterDraft = undefined">
+      <form class="prompt-body filter-form" @submit.prevent="filter(filterDraft)">
+        <div v-for="(rule, index) in filterDraft" :key="index" class="rule form-grid">
+          <select v-if="index" v-model="rule.or" aria-label="组合方式">
+            <option :value="false">且</option><option :value="true">或</option>
+          </select>
+          <span v-else class="muted">条件</span>
+          <select v-model="rule.column" aria-label="字段"><option v-for="column in result.columns" :key="column">{{ column }}</option></select>
+          <select v-model="rule.operator" aria-label="条件"><option v-for="(name, key) in operators" :key="key" :value="key">{{ name }}</option></select>
+          <input v-model="rule.value" aria-label="筛选值" :disabled="['isNull', 'isNotNull'].includes(rule.operator)"
+            :required="rule.operator === 'contains'" maxlength="1024" />
+          <button class="icon-button" type="button" title="移除条件" aria-label="移除条件" :disabled="filterDraft.length === 1"
+            @click="filterDraft.splice(index, 1)"><AppIcon name="X" /></button>
         </div>
-        <label v-if="filterDraft.operator === 'contains' || filterDraft.operator === 'equals'">
-          筛选值<input v-model="filterDraft.value" :required="filterDraft.operator === 'contains'" maxlength="1024" />
-        </label>
+        <p v-if="filterDraft.length > 1" class="muted">{{ description(filterDraft) }}</p>
         <footer class="dialog-actions">
+          <button class="button" type="button" :disabled="filterDraft.length >= 32" @click="filterDraft.push({ ...newRule(), or: false })"><AppIcon name="Plus" />添加条件</button>
           <span class="spacer"></span>
           <button class="button" type="button" @click="filterDraft = undefined">取消</button>
           <button class="button primary" type="submit">应用筛选</button>
         </footer>
       </form>
     </AppDialog>
+    <AppDialog v-if="review" title="待提交修改" wide @dismiss="review=false">
+      <div class="prompt-body paste-preview" @keydown.stop>
+        <p>{{ table.name }} · {{ changes.length }} 处修改</p>
+        <DataGrid label="修改清单" :data="{ columns:['主键值','字段','原值','新值'],rows:changes }" />
+        <footer class="dialog-actions"><span class="spacer"></span><button class="button" @click="review=false">返回编辑</button></footer>
+      </div>
+    </AppDialog>
+    <AppDialog v-if="preview" title="确认粘贴" wide :busy="saving" @dismiss="!saving && (preview = undefined)">
+      <div class="prompt-body paste-preview">
+        <p>{{ [table.database, table.schema, table.name].filter(Boolean).join('.') }} · {{ preview.edits.length }} 行，{{ preview.rows.length }} 处修改。空白单元格写入空字符串。</p>
+        <DataGrid label="待提交的修改" :data="{ columns: ['目标行号', '字段', '原值', '新值'], rows: preview.rows }" />
+        <p v-if="pasteError" role="alert" class="error-text">{{ pasteError }}</p>
+        <footer class="dialog-actions">
+          <span class="spacer"></span>
+          <button type="button" class="button" autofocus :disabled="saving" @click="preview = undefined">取消</button>
+          <button type="button" class="button primary" :disabled="saving" @click="commitPaste">{{ saving ? '正在提交' : '提交修改' }}</button>
+        </footer>
+      </div>
+    </AppDialog>
     <RowEditor v-if="rowEditor && result" :profile-id="profileId" :table="table" :data="result" :row="rowEditor.row"
-      @close="rowEditor = undefined" @saved="rowSaved" />
+      @close="rowEditor = undefined" @saved="rowSaved" @saving="saving = $event" />
     <AppDialog v-if="confirming" title="删除选中行" compact :busy="deleting"
       @dismiss="!deleting && (confirming = false)">
       <div class="prompt-body">
@@ -403,11 +579,16 @@ onScopeDispose(() => { request++ })
 </template>
 
 <style scoped>
-.data-table td:has(textarea) { position: relative; }
+.pending-cell { margin: 0 -12px; padding: 0 12px; line-height: 29px; background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
+.filter-form { max-height: 70vh; overflow: auto; }
+.rule { display: grid; grid-template-columns: 65px minmax(0, 1fr) 112px minmax(0, 1.5fr) 32px; gap: 8px; align-items: center; margin-bottom: 8px; }
+.rule :is(select, input) { min-width: 0; width: 100%; }
+.paste-preview { display: flex; flex-direction: column; height: min(60vh, 480px); }
+.paste-preview p { overflow-wrap: anywhere; }
+.paste-preview :deep(.data-table) { min-width: 100%; }
 .cell-measure { visibility: hidden; }
-.data-table textarea {
-  position: absolute;
-  inset: 0;
+.data-table .field-value { position: absolute; inset: 0; }
+.data-table .field-value > :deep(:is(textarea, select, input)) {
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -421,6 +602,6 @@ onScopeDispose(() => { request++ })
   white-space: pre;
   scrollbar-width: none;
 }
-.data-table textarea.changed { background: var(--accent-soft); }
-.data-table textarea:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.data-table :deep(.changed) { background: var(--accent-soft); }
+.data-table .field-value > :deep(:focus) { outline: 2px solid var(--accent); outline-offset: -2px; }
 </style>

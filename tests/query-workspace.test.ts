@@ -17,7 +17,10 @@ it('runs the entire script without a selection and sends only selected SQL to th
   store.profiles = [{ ...newDraft('sqlServer').config, id: 'server', name: '测试', hasPassword: false }]
   store.states.server = 'online'
   vi.spyOn(desktop, 'catalog').mockResolvedValue(['alpha', 'beta'])
-  const query = vi.spyOn(desktop, 'query').mockResolvedValue({ sets: [], affectedRows: 0, elapsedMs: 2, omitted: false, error: null })
+  const query = vi.spyOn(desktop, 'query').mockResolvedValue({
+    sets: ['a;b', '2'].map(value => ({ columns: ['result'], rows: [[value]], truncated: false })),
+    affectedRows: 0, elapsedMs: 2, omitted: false, error: null,
+  })
   const state = reactive({ profileId: 'server', database: 'alpha', sql: '' })
   const wrapper = mount(QueryWorkspace, { props: { state, active: true, theme: 'light' }, global: { plugins: [pinia] } })
   await vi.waitFor(() => expect(wrapper.find('textarea').exists()).toBe(true))
@@ -29,6 +32,13 @@ it('runs the entire script without a selection and sends only selected SQL to th
   await flushPromises()
   expect(query).toHaveBeenNthCalledWith(1, 'server', expect.any(String), 'alpha', text)
 
+  const cell = wrapper.get('.query-results tbody td')
+  expect(cell.text()).toBe('a;b')
+  await cell.trigger('mousedown', { button: 0 })
+  expect(cell.classes()).toContain('marked')
+  await run('结果 2').trigger('click')
+  expect(wrapper.get('.query-results tbody td').text()).toBe('2')
+  expect(wrapper.find('td.marked').exists()).toBe(false)
   await wrapper.get('select[aria-label="查询数据库"]').setValue('beta')
   input.element.setSelectionRange(text.indexOf('SELECT 2'), text.length)
   await input.trigger('select')

@@ -6,6 +6,63 @@ use crate::{
 use serde::Serialize;
 
 #[derive(Serialize)]
+pub struct TableInfo {
+    name: String,
+    rows: Option<String>,
+    bytes: Option<String>,
+    comment: Option<String>,
+    created: Option<String>,
+}
+
+pub async fn table_info(
+    driver: &mut Driver,
+    engine: Engine,
+    namespace: &str,
+) -> Result<Vec<TableInfo>> {
+    let sql = match engine {
+        Engine::Mysql => "SELECT TABLE_NAME, CAST(TABLE_ROWS AS CHAR),
+            CAST(DATA_LENGTH + INDEX_LENGTH AS CHAR), TABLE_COMMENT, CAST(CREATE_TIME AS CHAR)
+            FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ?
+            AND TABLE_TYPE = 'BASE TABLE'",
+        Engine::Postgres => "SELECT c.relname::text,
+            CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint::text END,
+            CASE WHEN c.relkind = 'r' THEN pg_total_relation_size(c.oid)::text END,
+            obj_description(c.oid, 'pg_class'), NULL::text
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relkind IN ('r','p')
+            AND (has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                OR has_any_column_privilege(c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'))",
+        Engine::SqlServer => "SELECT t.name, CONVERT(nvarchar(32), p.row_count),
+            CONVERT(nvarchar(32), a.pages * 8192), TRY_CONVERT(nvarchar(max), e.value),
+            CONVERT(nvarchar(19), t.create_date, 120)
+            FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.schema_id
+            OUTER APPLY (SELECT SUM(rows) row_count FROM sys.partitions
+                WHERE object_id = t.object_id AND index_id IN (0,1)) p
+            OUTER APPLY (SELECT SUM(u.used_pages) pages FROM sys.partitions part
+                JOIN sys.allocation_units u ON u.container_id =
+                CASE WHEN u.type = 2 THEN part.partition_id ELSE part.hobt_id END
+                WHERE part.object_id = t.object_id AND u.type IN (1,2,3)) a
+            LEFT JOIN sys.extended_properties e ON e.class = 1 AND e.major_id = t.object_id
+                AND e.minor_id = 0 AND e.name = N'MS_Description'
+            WHERE s.name = @P1 AND t.is_ms_shipped = 0",
+    };
+    driver
+        .text_rows(sql, &[namespace])
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(TableInfo {
+                name: required(row, 0)?.into(),
+                rows: nullable(row, 1).map(str::to_owned),
+                bytes: nullable(row, 2).map(str::to_owned),
+                comment: nullable(row, 3).map(str::to_owned),
+                created: nullable(row, 4).map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexColumn {
     name: String,

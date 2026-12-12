@@ -142,6 +142,7 @@ struct Handles {
 }
 
 pub struct Session {
+    _tunnel: Option<crate::tunnel::Tunnel>,
     config: ConnectionConfig,
     password: Zeroizing<String>,
     cancel: CancellationToken,
@@ -159,6 +160,26 @@ impl Session {
         script: &str,
         cancel: &CancellationToken,
     ) -> Result<QueryResult> {
+        self.query_mode(database, script, cancel, false, &[]).await
+    }
+
+    pub async fn query_plan(
+        &self,
+        database: &str,
+        script: &str,
+        cancel: &CancellationToken,
+    ) -> Result<QueryResult> {
+        self.query_mode(database, script, cancel, true, &[]).await
+    }
+
+    pub async fn query_mode(
+        &self,
+        database: &str,
+        script: &str,
+        cancel: &CancellationToken,
+        plan: bool,
+        values: &[String],
+    ) -> Result<QueryResult> {
         dataset::validate_name(database)?;
         let work = async {
             let mut driver = limited(
@@ -167,7 +188,11 @@ impl Session {
                 Driver::connect(&self.config, database, &self.password),
             )
             .await?;
-            let mut result = query::run(&mut driver, script).await?;
+            let mut result = if plan {
+                query::plan(&mut driver, script).await?
+            } else {
+                query::run_bound(&mut driver, script, values).await?
+            };
             result.error = result.error.map(|error| error.redact(&self.password));
             Ok::<_, AppError>(result)
         };
@@ -177,6 +202,32 @@ impl Session {
             _ = cancel.cancelled() => Err(AppError::cancelled()),
             result = work => result.map_err(|error| error.redact(&self.password)),
         }
+    }
+
+    pub async fn table_info(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+    ) -> Result<Vec<metadata::TableInfo>> {
+        dataset::validate_name(database)?;
+        let namespace = schema.unwrap_or(database);
+        dataset::validate_name(namespace)?;
+        limited(&self.cancel, self.config.timeout_seconds, async {
+            let mut driver = Driver::connect(&self.config, database, &self.password).await?;
+            metadata::table_info(&mut driver, self.config.engine, namespace).await
+        })
+        .await
+        .map_err(|error| error.redact(&self.password))
+    }
+
+    pub async fn inspect(&self, table: &Relation, kind: &str) -> Result<Vec<dataset::TextRow>> {
+        table.validate(self.config.engine)?;
+        limited(&self.cancel, self.config.timeout_seconds, async {
+            let mut driver = Driver::connect(&self.config, &table.database, &self.password).await?;
+            crate::design::inspect(&mut driver, self.config.engine, table, kind).await
+        })
+        .await
+        .map_err(|error| error.redact(&self.password))
     }
 
     pub async fn structure(&self, table: &Relation) -> Result<Vec<dataset::Field>> {
@@ -245,10 +296,14 @@ impl Session {
     }
 
     pub async fn save_row(&self, table: &Relation, edit: &RowEdit) -> Result<()> {
+        self.save_rows(table, std::slice::from_ref(edit)).await
+    }
+
+    pub async fn save_rows(&self, table: &Relation, edits: &[RowEdit]) -> Result<()> {
         table.validate(self.config.engine)?;
         limited(&self.cancel, self.config.timeout_seconds, async {
             let mut driver = Driver::connect(&self.config, &table.database, &self.password).await?;
-            row_edit::save(&mut driver, self.config.engine, table, edit).await
+            row_edit::save(&mut driver, self.config.engine, table, edits).await
         })
         .await
         .map_err(|error| error.redact(&self.password))
@@ -374,9 +429,11 @@ impl Session {
         });
     }
 
-    pub async fn open(config: ConnectionConfig, password: Zeroizing<String>) -> Result<Self> {
+    pub async fn open(mut config: ConnectionConfig, password: Zeroizing<String>) -> Result<Self> {
+        let tunnel = crate::tunnel::start(&mut config).await?;
         let root = Driver::connect(&config, config.initial_database(), &password).await?;
         Ok(Self {
+            _tunnel: tunnel,
             config,
             password,
             cancel: CancellationToken::new(),

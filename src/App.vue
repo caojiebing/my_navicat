@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watchEffect } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { version } from '../package.json'
 import { desktop } from './desktop'
 import {
@@ -16,7 +17,19 @@ import CreateTableDialog from './components/CreateTableDialog.vue'
 import ExplorerTree from './components/ExplorerTree.vue'
 import WorkspaceContent from './components/WorkspaceContent.vue'
 import ExportDatabaseDialog from './components/ExportDatabaseDialog.vue'
+import { runningBackup, tick } from './backup'
 
+const writingImport = ref(false)
+const BackupTools = defineAsyncComponent(() => import('./components/BackupTools.vue'))
+const backupTools = ref(false)
+let backupTimer: ReturnType<typeof setInterval>
+const databaseTools = ['ER 关系图','数据库结构比对','会话与锁等待']
+const DatabaseTools = defineAsyncComponent(() => import('./components/DatabaseTools.vue'))
+const QueryDesigner = defineAsyncComponent(() => import('./components/QueryDesigner.vue'))
+const ObjectTools = defineAsyncComponent(() => import('./components/ObjectTools.vue'))
+const objectTool = ref('')
+const DataTransfer = defineAsyncComponent(() => import('./components/DataTransfer.vue'))
+const transfer = ref('')
 const QueryWorkspace = defineAsyncComponent(() => import('./components/QueryWorkspace.vue'))
 
 const store = useWorkspace()
@@ -25,6 +38,8 @@ const workspaceRoot = ref<HTMLElement>()
 const themeQuery = window.matchMedia('(prefers-color-scheme: dark)')
 const systemDark = ref(themeQuery.matches)
 const showExplorer = ref(true)
+const focusMode = ref(false)
+const explorerVisible = computed(() => showExplorer.value && !focusMode.value)
 const resizeWidth = ref<number>()
 const menu = ref<{ id: string; items: MenuItem[]; x: number; y: number }>()
 const connectionForm = ref<{ engine: Engine; profile?: Profile }>()
@@ -136,6 +151,9 @@ async function importSql() {
 }
 
 function systemChanged(event: MediaQueryListEvent) { systemDark.value = event.matches }
+watch(() => store.active, () => {
+  workspaceRoot.value?.querySelector<HTMLElement>('.tabbar [aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+}, { flush: 'post' })
 watchEffect(() => { document.documentElement.dataset.theme = activeTheme.value })
 
 function report(error: unknown) {
@@ -244,6 +262,7 @@ function search() {
   const field = workspaceRoot.value?.querySelector<HTMLInputElement>('.field-search input')
   if (field) field.focus()
   else {
+    focusMode.value = false
     showExplorer.value = true
     requestAnimationFrame(() => explorer.value?.focusSearch())
   }
@@ -455,6 +474,13 @@ function nodeContext(node: CatalogNode, x: number, y: number) {
   ] }
 }
 
+const otherQuery = ref('')
+watch(() => [store.active, store.split, store.tabs.length], () => {
+  const other = store.tabs.filter(t => t.query && t.node.id !== store.split)
+  if (other.some(t => t.node.id === store.active)) otherQuery.value = store.active
+  else if (!other.some(t => t.node.id === otherQuery.value)) otherQuery.value = other[0]?.node.id || ''
+}, { immediate: true })
+const dual = computed(() => !!(activeQuery.value && store.split && otherQuery.value))
 function closeActive() {
   store.closeTabs(tab => tab.node.id === store.active)
 }
@@ -462,10 +488,16 @@ function closeActive() {
 function tabContext(id: string, event: MouseEvent) {
   const index = store.tabs.findIndex(tab => tab.node.id === id)
   menu.value = { id, x: event.clientX, y: event.clientY, items: [
+    ...(store.tabs[index]?.query ? [{ label: store.split === id ? '取消分屏' : '在右侧分屏', icon: 'PanelRight',
+      disabled: store.split !== id && store.tabs.filter(t => t.query).length < 2,
+      action: () => { store.split = store.split === id ? '' : id; if (!activeQuery.value) store.active = id } }] : []),
+    { label: store.tabs[index]?.pinned ? '取消固定' : '固定标签页', icon: 'Pin', action: () => store.togglePin(id) },
     { label: '关闭标签页', icon: 'X', shortcut: 'Ctrl W', action: () => store.closeTabs(tab => tab.node.id === id) },
-    { label: '关闭其他标签页', disabled: store.tabs.length < 2, action: () => store.closeTabs(tab => tab.node.id !== id) },
-    { label: '关闭右侧标签页', disabled: index === store.tabs.length - 1, action: () => store.closeTabs((_, itemIndex) => itemIndex > index) },
-    { label: '关闭全部标签页', action: () => store.closeTabs(() => true) },
+    { label: '关闭其他标签页', disabled: !store.tabs.some(tab => !tab.pinned && tab.node.id !== id), action: () => store.closeTabs(tab => !tab.pinned && tab.node.id !== id) },
+    { label: '关闭左侧标签页', disabled: !store.tabs.slice(0, index).some(tab => !tab.pinned),
+      action: () => store.closeUnpinned(0, index) },
+    { label: '关闭右侧标签页', disabled: index === store.tabs.length - 1, action: () => store.closeUnpinned(index + 1) },
+    { label: '关闭未固定标签页', disabled: !store.tabs.some(tab => !tab.pinned), action: () => store.closeUnpinned() },
     divider,
     { label: '恢复最近关闭的标签页', disabled: !store.closed.length, action: store.reopen },
   ] }
@@ -485,8 +517,9 @@ function menuItems(label: string): MenuItem[] {
       { label: '复制对象名称', icon: 'Copy', disabled: !current.value, action: () => { if (current.value) copy(current.value.label) } },
     ]
     case '查看': return [
-      { label: showExplorer.value ? '隐藏资源管理器' : '显示资源管理器', icon: 'ListTree',
-        action: () => { showExplorer.value = !showExplorer.value } },
+      { label: focusMode.value ? '退出专注模式' : '专注模式', shortcut: 'F11', action: () => { focusMode.value = !focusMode.value } },
+      { label: explorerVisible.value ? '隐藏资源管理器' : '显示资源管理器', icon: 'ListTree',
+        action: () => { showExplorer.value = !explorerVisible.value; focusMode.value = false } },
       { label: '表收藏', icon: 'Star', action: () => { showFavorites.value = true } },
       divider,
       { label: '浅色', icon: 'Sun', action: () => changeTheme('light') },
@@ -494,6 +527,11 @@ function menuItems(label: string): MenuItem[] {
       { label: '跟随系统', icon: 'Monitor', action: () => changeTheme('system') },
     ]
     case '工具': return [
+      { label: '备份与恢复', icon: 'HardDrive', action: () => { backupTools.value = true } },
+      ...['跨库对象搜索', '图形化查询', ...databaseTools, '过程与函数', '用户与角色'].map(label => ({ label, disabled: !onlineProfiles.value.length, action: () => { objectTool.value = label } })),
+      divider,
+      ...['导入 CSV / Excel', '表结构与数据比对', '跨库传输'].map(label => ({ label, disabled: !onlineProfiles.value.length, action: () => { transfer.value = label } })),
+      divider,
       { label: '刷新当前对象', icon: 'RefreshCw', shortcut: 'F5', disabled: !canRefresh.value, action: () => refresh() },
       { label: '新建查询', icon: 'Terminal', shortcut: 'Ctrl N', action: () => newQuery() },
     ]
@@ -502,7 +540,7 @@ function menuItems(label: string): MenuItem[] {
       ...store.tabs.map(tab => ({ label: tab.title, icon: 'Folder', action: () => { store.active = tab.node.id } })),
       divider,
       { label: '恢复最近关闭的标签页', disabled: !store.closed.length, action: store.reopen },
-      { label: '关闭全部标签页', disabled: !store.tabs.length, action: () => store.closeTabs(() => true) },
+      { label: '关闭未固定标签页', disabled: !store.tabs.some(tab => !tab.pinned), action: () => store.closeUnpinned() },
     ]
     default: return [{ label: '关于 DataPilot', icon: 'CircleHelp', action: () => { prompt.value = { type: 'about' } } }]
   }
@@ -565,9 +603,17 @@ function globalKey(event: KeyboardEvent) {
     return
   }
   if (menu.value || event.defaultPrevented) return
-  if (ctrl && key === 'n') {
+  if (key === 'f11') {
+    event.preventDefault()
+    if (!event.repeat) focusMode.value = !focusMode.value
+  } else if (ctrl && key === 'n') {
     event.preventDefault()
     newQuery()
+  } else if (ctrl && event.shiftKey && key === 'f') {
+    event.preventDefault()
+    focusMode.value = false
+    showExplorer.value = true
+    requestAnimationFrame(() => explorer.value?.focusSearch())
   } else if (ctrl && key === 'f' && !activeQuery.value) {
     event.preventDefault()
     search()
@@ -588,12 +634,50 @@ function globalKey(event: KeyboardEvent) {
   }
 }
 
+const exiting = ref(false)
+const affectedTabs = computed(() => store.tabs.filter(tab =>
+  (exiting.value || store.closing.includes(tab.node.id)) && (tab.pendingEdits || tab.savingEdits)))
+const writing = computed(() => affectedTabs.value.some(tab => tab.savingEdits))
+function cancelClosing() {
+  exiting.value = false
+  store.closing = []
+}
+function discardAndClose() {
+  if (writing.value) return
+  if (exiting.value) run(async () => {
+    await store.flushLibrary()
+    await getCurrentWindow().destroy()
+  })
+  else store.confirmClose()
+}
+let unlisten: (() => void) | undefined
 onMounted(() => {
   void store.initialize()
+  backupTimer = setInterval(() => void tick(onlineProfiles.value.map(p => p.id)), 15000)
+  if (desktop.available()) {
+    try {
+      void getCurrentWindow().onCloseRequested(async event => {
+        if (writingImport.value || runningBackup.value) {
+          event.preventDefault()
+          alert.value = { kind: 'validation', message: '请等待导入完成或停止正在运行的备份后退出。' }
+          return
+        }
+        await store.flushLibrary()
+        if (store.libraryError || store.tabs.some(tab => tab.pendingEdits || tab.savingEdits)) {
+          event.preventDefault()
+          exiting.value = true
+        }
+      }).then(stop => { unlisten = stop }).catch(cause => { alert.value = failure(cause) })
+    } catch (cause) {
+      alert.value = failure(cause)
+    }
+  }
   themeQuery.addEventListener('change', systemChanged)
   window.addEventListener('keydown', globalKey)
 })
 onBeforeUnmount(() => {
+  clearInterval(backupTimer)
+  unlisten?.()
   themeQuery.removeEventListener('change', systemChanged)
   window.removeEventListener('keydown', globalKey)
 })
@@ -614,7 +698,7 @@ onBeforeUnmount(() => {
           :aria-label="activeTheme === 'dark' ? '切换到浅色' : '切换到深色'"
           @click="changeTheme(activeTheme === 'dark' ? 'light' : 'dark')"><AppIcon :name="activeTheme === 'dark' ? 'Sun' : 'Moon'" /></button>
       </div>
-      <div class="toolbar" role="group" aria-label="主工具栏">
+      <div v-if="!focusMode" class="toolbar" role="group" aria-label="主工具栏">
         <button type="button" class="button primary connect-button" data-menu-trigger aria-haspopup="menu"
           :aria-expanded="menu?.id === 'connect'" @click="atButton($event, 'connect', listConnections())">
           <AppIcon name="Plus" />连接<AppIcon name="ChevronDown" :size="13" />
@@ -634,9 +718,9 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div ref="workspaceRoot" class="desktop-main" :class="{ 'without-explorer': !showExplorer }"
+    <div ref="workspaceRoot" class="desktop-main" :class="{ 'without-explorer': !explorerVisible }"
       :style="{ '--sidebar-width': sidebarWidth + 'px' }">
-      <template v-if="showExplorer">
+      <template v-if="explorerVisible">
         <ExplorerTree ref="explorer" @create="atButton($event, 'tree-create', listConnections())"
           @activate="activate" @context="nodeContext" @failure="report" />
         <div class="splitter" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整资源管理器宽度"
@@ -644,29 +728,41 @@ onBeforeUnmount(() => {
           @pointerdown="resize" @keydown.left.prevent="applyWidth(sidebarWidth - 12)" @keydown.right.prevent="applyWidth(sidebarWidth + 12)"></div>
       </template>
       <div class="work-pane">
-        <div class="tabbar" role="tablist" aria-label="工作区标签页">
+        <div class="tabbar" @dblclick.self="newQuery()" role="tablist" aria-label="工作区标签页">
           <button type="button" role="tab" class="workspace-tab home-tab" :aria-selected="!store.active"
             :class="{ active: !store.active }" @click="store.active = ''"><AppIcon name="Monitor" :size="15" />工作区</button>
           <div v-for="tab in store.tabs" :key="tab.node.id" class="workspace-tab tab-wrap" :class="{ active: store.active === tab.node.id }"
+            @mousedown.middle.prevent @auxclick.middle.prevent="!tab.pinned && store.closeTabs(item => item.node.id === tab.node.id)"
             draggable="true" @dragstart="movingTab = tab.node.id; $event.dataTransfer?.setData('text/plain', tab.node.id)"
             @dragend="movingTab = ''" @dragover="movingTab && $event.preventDefault()"
             @drop.prevent="store.moveTab(movingTab, tab.node.id); movingTab = ''" @contextmenu.prevent="tabContext(tab.node.id, $event)">
-            <button type="button" role="tab" :aria-selected="store.active === tab.node.id" :title="tab.title"
-              @click="store.active = tab.node.id"><AppIcon :name="tab.query ? 'Terminal' : tab.structure ? 'Columns3' : 'Folder'" :size="15" /><span>{{ tab.title }}</span></button>
-            <button class="icon-button close-tab" type="button" :aria-label="'关闭 ' + tab.title" title="关闭标签页"
+            <button type="button" role="tab" :aria-selected="store.active === tab.node.id" :title="[store.profileIndex.get(tab.node.profileId || tab.query?.profileId || '')?.name, tab.node.database || tab.query?.database, tab.node.schema, tab.title].filter(Boolean).join(' / ')"
+              @click="store.active = tab.node.id"><AppIcon :name="tab.query ? 'Terminal' : tab.structure ? 'Columns3' : 'Folder'" :size="15" /><span>{{ tab.title }}</span><span v-if="tab.pendingEdits" aria-label="未提交" title="未提交">●</span></button>
+            <button v-if="tab.pinned" type="button" class="icon-button close-tab" title="取消固定" aria-label="取消固定" @click="store.togglePin(tab.node.id)"><AppIcon name="Pin" :size="13" /></button>
+            <button v-else class="icon-button close-tab" type="button" :aria-label="'关闭 ' + tab.title" title="关闭标签页"
               @click="store.closeTabs(item => item.node.id === tab.node.id)"><AppIcon name="X" :size="13" /></button>
           </div>
+          <button type="button" class="icon-button new-query-tab" title="新建查询 (Ctrl+N)" aria-label="新建查询" @click="newQuery()"><AppIcon name="Plus" /></button>
         </div>
-        <WorkspaceContent v-if="!activeQuery" :data-refresh="dataRefresh" @create="create" @activate="activate"
+        <WorkspaceContent v-if="!activeQuery && !store.activeTab?.gridOptions" :data-refresh="dataRefresh" @create="create" @activate="activate"
           @context="nodeContext" @structure="store.openStructure" @query="selectFrom" @create-table="createTableTarget" />
         <template v-for="tab in store.tabs" :key="tab.node.id">
-          <QueryWorkspace v-if="tab.query" v-show="store.active === tab.node.id"
-            :state="tab.query" :active="store.active === tab.node.id" :theme="activeTheme" :find-key="queryFind"
-            @connect="start" @history="store.openQuery" />
+          <WorkspaceContent v-if="tab.gridOptions && (tab.node.id === store.active || tab.pendingEdits || tab.savingEdits || tab.batchMode)"
+            v-show="tab.node.id === store.active" :table-tab="tab" :data-refresh="dataRefresh"
+            @activate="activate" @structure="store.openStructure" />
         </template>
+        <div v-show="activeQuery" class="query-panes" :class="{ dual }">
+          <QueryWorkspace v-for="tab in store.tabs.filter(t => t.query)" :key="tab.node.id"
+            v-show="store.active === tab.node.id || (dual && [store.split, otherQuery].includes(tab.node.id))"
+            :class="{ 'right-query': store.split === tab.node.id, 'focused-query': store.active === tab.node.id }"
+            @focusin="store.active = tab.node.id" @pointerdown="store.active = tab.node.id"
+            :state="tab.query!" :active="store.active === tab.node.id" :theme="activeTheme" :find-key="queryFind"
+            @connect="start" @history="store.openQuery" />
+        </div>
       </div>
     </div>
 
+    <div v-if="store.libraryError" class="notification" role="alert">{{ store.libraryError }}</div>
     <div v-if="alert || store.startupError" class="notification" role="alert">
       <AppIcon name="CircleAlert" />
       <span><strong>{{ errorLabel((alert || store.startupError)!) }}</strong> · {{ (alert || store.startupError)?.message }}</span>
@@ -686,6 +782,11 @@ onBeforeUnmount(() => {
       <span class="status-segment version">DataPilot {{ version }}</span>
     </footer>
 
+    <BackupTools v-if="backupTools" :initial="contextNode?.profileId" :database="contextNode?.database" @close="backupTools = false" />
+    <QueryDesigner v-if="objectTool === '图形化查询'" :initial="activeQuery?.profileId || contextNode?.profileId" :database="activeQuery?.database || contextNode?.database" @close="objectTool = ''" />
+    <DatabaseTools v-else-if="databaseTools.includes(objectTool)" :mode="objectTool" :initial="activeQuery?.profileId || contextNode?.profileId" :database="activeQuery?.database || contextNode?.database" @close="objectTool = ''" />
+    <ObjectTools v-else-if="objectTool" :mode="objectTool" :initial="contextNode?.profileId" :database="contextNode?.database" @close="objectTool = ''" />
+    <DataTransfer v-if="transfer" @writing="writingImport = $event" :mode="transfer" :initial="contextNode?.profileId" :database="contextNode?.database" @close="transfer = ''" />
     <ActionMenu v-if="menu" :key="menu.id" :x="menu.x" :y="menu.y" :items="menu.items" @close="menu = undefined" />
     <ConnectionDialog v-if="connectionForm" :engine="connectionForm.engine" :profile="connectionForm.profile"
       :groups="groupNames" @close="connectionForm = undefined" />
@@ -694,6 +795,18 @@ onBeforeUnmount(() => {
     <ExportDatabaseDialog v-if="exportDialog" :backup="exportDialog === 'backup'" :profiles="onlineProfiles"
       :initial-id="toolbarExport?.id" :initial-database="toolbarExport?.target.database"
       @close="exportDialog = undefined" @export="scope => { exportDialog = undefined; void exportSql(scope) }" />
+    <AppDialog v-if="store.closing.length || exiting" :title="writing ? '正在保存' : '未提交的表数据'" compact @dismiss="cancelClosing">
+      <div class="prompt-body">
+        <p v-if="store.libraryError" class="error-text">{{ store.libraryError }}</p>
+        <p>{{ affectedTabs.map(tab => [store.profileIndex.get(tab.node.profileId || '')?.name, tab.node.database, tab.node.schema, tab.title].filter(Boolean).join(' / ')).join('、') }}</p>
+        <p>{{ writing ? '请等待保存完成。' : exiting ? '放弃未提交的修改并退出？' : '放弃未提交的修改并关闭标签页？' }}</p>
+        <footer class="dialog-actions">
+          <span class="spacer"></span>
+          <button class="button" autofocus @click="cancelClosing">返回</button>
+          <button v-if="!writing" class="button danger" @click="discardAndClose">{{ exiting ? '放弃并退出' : '放弃并关闭' }}</button>
+        </footer>
+      </div>
+    </AppDialog>
     <AppDialog v-if="exportProgress" title="导出进度" compact :busy="!!exporting" @dismiss="closeExportProgress">
       <div class="prompt-body">
         <template v-if="exporting">

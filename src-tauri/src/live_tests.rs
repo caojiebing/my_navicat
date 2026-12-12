@@ -119,6 +119,26 @@ async fn check_queries(engine: Engine, prefix: &str, port: u16, schema: Option<&
     assert_eq!(ordered.rows[0][2].as_deref(), Some(""));
     assert_eq!(ordered.rows[1][2], None);
     assert_eq!(ordered.rows[0][1].as_deref(), Some("18"));
+
+    let batch = |second_previous: Option<&str>| -> Vec<RowEdit> {
+        serde_json::from_value(serde_json::json!([
+            { "mode": "update", "keyColumns": ordered.key_columns, "key": ordered.row_keys[0],
+              "values": [{ "column": "note", "previous": "", "value": "first" }] },
+            { "mode": "update", "keyColumns": ordered.key_columns, "key": ordered.row_keys[1],
+              "values": [{ "column": "note", "previous": second_previous, "value": "second" }] }
+        ]))
+        .unwrap()
+    };
+    assert!(session
+        .save_rows(&table, &batch(Some("stale")))
+        .await
+        .is_err());
+    let unchanged = session.grid(&table, 1, 100, Some(&sort)).await.unwrap();
+    assert_eq!(unchanged.rows, ordered.rows);
+    session.save_rows(&table, &batch(None)).await.unwrap();
+    let updated = session.grid(&table, 1, 100, Some(&sort)).await.unwrap();
+    assert_eq!(updated.rows[0][2].as_deref(), Some("first"));
+    assert_eq!(updated.rows[1][2].as_deref(), Some("second"));
     let output = session
         .query("pilot_lab", &format!("DROP TABLE {qualified}"), &cancel)
         .await
@@ -244,6 +264,9 @@ fn fixture_config(
         } else {
             TlsMode::Disabled
         },
+        ssh: None,
+        client_certificate: String::new(),
+        client_key: String::new(),
         ca_certificate: read("CA_CERT").unwrap_or_default(),
         group: String::new(),
     };

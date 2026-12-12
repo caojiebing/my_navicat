@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { desktop } from '../desktop'
 import { errorLabel, failure, type Engine, type Failure, type Field, type IndexColumn, type Relation } from '../model'
 import { columnChangeSql, columnTypes, columnTypeWithSize, createIndexSql, supportsTypeSize } from '../table-design'
+import TableRules from './TableRules.vue'
 import AppDialog from './AppDialog.vue'
 import AppIcon from './AppIcon.vue'
 
@@ -10,11 +11,28 @@ const props = defineProps<{ profileId: string; table: Relation; refreshKey: numb
 const fields = ref<Field[]>([])
 const error = ref<Failure>()
 const loading = ref(false)
-const mode = ref<'columns' | 'indexes' | 'ddl'>('columns')
+const mode = ref<'columns' | 'indexes' | 'ddl' | 'rules' | 'properties'>('columns')
 const indexRows = ref<IndexColumn[]>()
 const indexError = ref<Failure>()
 const indexLoading = ref(false)
 const indexFields = ref<string[]>([])
+const drag = ref<number>()
+const descending = ref<string[]>([])
+const include = ref<string[]>([])
+const properties = ref<import('../model').TableInfo>()
+async function showProperties() {
+  mode.value = 'properties'
+  properties.value = undefined
+  try {
+    const data = await desktop.tableInfo(props.profileId, props.table.database, props.table.schema)
+    properties.value = data.find(t => t.name === props.table.name)
+  } catch (cause) { error.value = failure(cause) }
+}
+function move(index: number) {
+  const from = drag.value
+  if (from === undefined || from === index || props.engine !== 'mysql' || loading.value) return
+  openDesign('move', fields.value[from], fields.value[from < index ? index : index - 1])
+}
 const indexUnique = ref(false)
 const indexes = computed(() => {
   const grouped = new Map<string, { info: IndexColumn; keys: string[]; includes: string[] }>()
@@ -30,7 +48,7 @@ const ddl = ref('')
 const ddlLoading = ref(false)
 const ddlError = ref<Failure>()
 const copied = ref(false)
-const design = ref<{ kind: 'add' | 'edit' | 'drop' | 'move' | 'index'; field?: Field; after?: Field }>()
+const design = ref<{ kind: 'add' | 'edit' | 'drop' | 'move' | 'index' | 'options'; field?: Field; after?: Field }>()
 const columnName = ref('')
 const dataType = ref('')
 const dimensions = ref('')
@@ -41,7 +59,13 @@ const generating = ref(false)
 const applying = ref(false)
 const applied = ref(false)
 const dimensioned = computed(() => supportsTypeSize(props.engine, dataType.value))
+const advanced = computed(() => ({
+  mysql: { title: '行格式', values: ['DEFAULT','DYNAMIC','COMPACT'] },
+  sqlServer: { title: '锁升级', values: ['AUTO','TABLE'] },
+  postgres: { title: '填充因子', values: ['70','80','90','100'] },
+})[props.engine])
 const designTitle = computed(() => {
+  if (design.value?.kind === 'options') return '高级表选项'
   if (design.value?.kind === 'index') return '新增索引'
   if (design.value?.kind === 'add') return '新增字段'
   if (design.value?.kind === 'edit') return '编辑字段'
@@ -122,15 +146,18 @@ function refreshStructure() {
   if (mode.value === 'ddl') void loadDdl()
   if (mode.value === 'indexes') void loadIndexes()
   void refresh()
+  if (mode.value === 'properties') void showProperties()
 }
 watch(() => props.refreshKey, refreshStructure, { immediate: true })
 
-function openDesign(kind: 'add' | 'edit' | 'drop' | 'move' | 'index', field?: Field, after?: Field) {
+function openDesign(kind: 'add' | 'edit' | 'drop' | 'move' | 'index' | 'options', field?: Field, after?: Field) {
   applied.value = false
   columnName.value = field?.name ?? ''
   dataType.value = field?.dataType ?? columnTypes[props.engine][0]
   dimensions.value = ''
   nullable.value = field?.nullable ?? true
+  descending.value = []
+  include.value = []
   indexFields.value = []
   indexUnique.value = false
   previewSql.value = ''
@@ -138,6 +165,13 @@ function openDesign(kind: 'add' | 'edit' | 'drop' | 'move' | 'index', field?: Fi
   generating.value = false
   design.value = { kind, field, after }
   if (kind === 'move' || kind === 'drop') void generateSql()
+}
+
+function reuseIndex(keys: string[], includes: string[], unique: boolean) {
+  openDesign('index')
+  indexFields.value = [...keys]
+  include.value = [...includes]
+  indexUnique.value = unique
 }
 
 async function generateSql() {
@@ -150,8 +184,11 @@ async function generateSql() {
     const { kind, field, after } = change
     const engine = props.engine
     const table = props.table
-    if (kind === 'index') {
-      previewSql.value = createIndexSql(engine, table, columnName.value, indexFields.value, indexUnique.value)
+    if (kind === 'options') {
+      const sql = await desktop.designSql(props.profileId, table, { kind, name: table.name, action: columnName.value })
+      if (design.value === change) previewSql.value = sql
+    } else if (kind === 'index') {
+      previewSql.value = createIndexSql(engine, table, columnName.value, indexFields.value, indexUnique.value, descending.value, include.value)
     } else if (kind === 'add') {
       const name = columnName.value.trim()
       if (!name || name.includes('\0')) throw new Error('请输入有效的字段名称。')
@@ -196,12 +233,14 @@ async function applyChange() {
 </script>
 
 <template>
-  <div class="table-data">
-    <div class="object-actions">
+  <div class="table-data" tabindex="-1" @keydown.insert.prevent="!design && !loading && fields.length && (mode === 'columns' || mode === 'indexes') && openDesign(mode === 'columns' ? 'add' : 'index')">
+    <div class="object-actions table-page-tools">
       <button class="icon-button" type="button" title="刷新结构" aria-label="刷新结构" :disabled="loading || ddlLoading || indexLoading"
         @click="refreshStructure"><AppIcon name="RefreshCw" /></button>
       <button class="toolbar-button" type="button" :aria-pressed="mode === 'columns'" @click="mode = 'columns'">字段</button>
       <button class="toolbar-button" type="button" :aria-pressed="mode === 'indexes'" @click="showIndexes">索引</button>
+      <button class="toolbar-button" :aria-pressed="mode === 'rules'" @click="mode = 'rules'">约束</button>
+      <button class="toolbar-button" :aria-pressed="mode === 'properties'" @click="showProperties">表属性</button>
       <button class="toolbar-button" type="button" :aria-pressed="mode === 'ddl'" @click="showDdl">建表 SQL</button>
       <button v-if="mode === 'columns'" class="toolbar-button" type="button" :disabled="loading || !!error || !fields.length"
         @click="openDesign('add')"><AppIcon name="Plus" />新增字段</button>
@@ -215,37 +254,49 @@ async function applyChange() {
       <span v-if="fields.length && mode === 'columns'" class="muted row-count">{{ fields.length }} 个字段</span>
       <span v-if="mode === 'indexes' && indexRows" class="muted row-count">{{ indexes.length }} 个索引</span>
     </div>
-    <div v-if="mode === 'columns' && error" class="inline-error" role="alert">
+    <div v-if="mode !== 'ddl' && error" class="inline-error" role="alert">
       <AppIcon name="CircleAlert" /><span>{{ errorLabel(error) }} · {{ error.message }}</span>
     </div>
     <div v-if="mode === 'ddl' && ddlError" class="inline-error" role="alert">
       <AppIcon name="CircleAlert" /><span>{{ errorLabel(ddlError) }} · {{ ddlError.message }}</span>
     </div>
-    <pre v-if="mode === 'ddl'" class="object-scroll ddl-preview" aria-label="建表 SQL" tabindex="0">{{ ddl }}</pre>
+    <TableRules v-if="mode === 'rules' && !loading && !error" v-bind="props" :fields="fields" @changed="refreshStructure" />
+    <div v-else-if="mode === 'properties'" class="object-scroll">
+      <div class="object-actions"><button class="toolbar-button" @click="openDesign('options')"><AppIcon name="Settings2" />高级表选项</button></div>
+      <table class="object-table"><tbody>
+        <tr v-for="(value, key) in { 数据库: table.database, 架构: table.schema, 表名: table.name, 字段数: fields.length, 估算行数: properties?.rows, 空间字节: properties?.bytes, 创建时间: properties?.created, 备注: properties?.comment }" :key="key">
+          <td>{{ key }}</td><td>{{ value ?? '—' }}</td>
+        </tr>
+      </tbody></table>
+    </div>
+    <pre v-else-if="mode === 'ddl'" class="object-scroll ddl-preview" aria-label="建表 SQL" tabindex="0">{{ ddl }}</pre>
     <div v-else-if="mode === 'indexes'" class="object-scroll">
       <div v-if="indexError" class="inline-error" role="alert">
         <AppIcon name="CircleAlert" />{{ indexError.message }}
         <button class="button" type="button" @click="loadIndexes">重试</button>
       </div>
       <table v-else-if="indexes.length" class="object-table index-table" aria-label="表索引">
-        <thead><tr><th scope="col">索引名</th><th scope="col">类型</th><th scope="col">属性</th><th scope="col">键字段</th><th scope="col">包含字段</th></tr></thead>
+        <thead><tr><th scope="col">索引名</th><th scope="col">类型</th><th scope="col">属性</th><th scope="col">键字段</th><th scope="col">包含字段</th><th scope="col">操作</th></tr></thead>
         <tbody><tr v-for="{ info, keys, includes } in indexes" :key="info.name">
           <td :title="info.name">{{ info.name }}</td><td :title="info.method">{{ info.method }}</td>
           <td>{{ info.primary ? '主键' : info.unique ? '唯一' : '—' }}</td>
           <td :title="keys.join(', ')">{{ keys.join(', ') || '—' }}</td>
           <td :title="includes.join(', ')">{{ includes.join(', ') || '—' }}</td>
+          <td><button class="icon-button" aria-label="复用索引字段" title="复用索引字段和唯一性，新索引默认升序"
+            :disabled="loading || !keys.length || [...keys,...includes].some(n => !fields.some(f => f.name === n))"
+            @click="reuseIndex(keys,includes,info.unique)"><AppIcon name="Copy" /></button></td>
         </tr></tbody>
       </table>
       <p v-else-if="!indexLoading" class="empty-rows">没有可见索引</p>
     </div>
-    <div v-else class="object-scroll">
+    <div v-else-if="mode === 'columns'" class="object-scroll">
       <table v-if="fields.length" class="object-table structure-table" aria-label="表结构">
         <thead><tr>
           <th scope="col">字段</th><th scope="col">数据类型</th><th scope="col">允许 NULL</th><th scope="col">默认值</th>
           <th scope="col">主键顺序</th><th scope="col">属性</th><th scope="col">备注</th><th scope="col">操作</th>
         </tr></thead>
         <tbody>
-          <tr v-for="(field, index) in fields" :key="field.name">
+          <tr v-for="(field, index) in fields" :key="field.name" :draggable="engine === 'mysql' && !loading && !error" @dragstart="drag = index" @dragend="drag = undefined" @dragover.prevent @drop.prevent="move(index)">
             <td :title="field.definition">{{ field.name }}</td>
             <td :title="field.dataType">{{ field.dataType }}</td>
             <td>{{ field.nullable ? '是' : '否' }}</td>
@@ -270,19 +321,31 @@ async function applyChange() {
       </table>
     </div>
     <AppDialog v-if="design" :title="designTitle" compact :busy="generating || applying" @dismiss="!generating && !applying && (design = undefined)">
-      <form class="prompt-body" @submit.prevent="!previewSql && generateSql()">
+      <form class="prompt-body" @submit.prevent="!previewSql && generateSql()" @keydown.ctrl.s.prevent.stop="!previewSql && generateSql()">
         <p v-if="design.kind === 'drop'" class="error-text">删除字段 {{ design.field?.name }} 将移除该字段中的数据。</p>
-        <p v-if="previewSql && design.kind === 'edit'" class="muted">更改类型或 NULL 设置可能影响现有数据。</p>
+        <p v-if="previewSql && design.kind === 'edit'" class="muted">{{ design.field?.definition }} → {{ columnTypeWithSize(engine, dataType, dimensions) }} {{ nullable ? 'NULL' : 'NOT NULL' }}。变更可能影响数据。</p>
+        <p v-if="previewSql && design.kind === 'options'" class="error-text">修改表选项可能锁表或重建数据，请核对影响范围。</p>
         <pre v-if="previewSql" class="ddl-preview design-preview" aria-label="变更 SQL">{{ previewSql }}</pre>
+        <div v-else-if="design.kind === 'options'" class="form-grid">
+          <label>{{ advanced.title }}<select v-model="columnName" required><option value="" disabled>选择新值</option><option v-for="n in advanced.values" :key="n">{{ n }}</option></select></label>
+        </div>
         <template v-else-if="design.kind === 'index'">
           <label>索引名<input v-model="columnName" required /></label>
           <fieldset class="index-fields">
             <legend>索引字段</legend>
-            <label v-for="field in fields" :key="field.name">
-              <input v-model="indexFields" type="checkbox" :value="field.name" />
+            <div v-for="field in fields" :key="field.name" style="display:flex;gap:12px"><label>
+              <input v-model="indexFields" :disabled="include.includes(field.name)" type="checkbox" :value="field.name" />
               <span>{{ field.name }}</span><span v-if="indexFields.includes(field.name)" class="muted">{{ indexFields.indexOf(field.name) + 1 }}</span>
             </label>
+            <label v-if="indexFields.includes(field.name)"><input v-model="descending" type="checkbox" :value="field.name" />降序</label>
+            <label v-else-if="engine !== 'mysql'"><input v-model="include" type="checkbox" :value="field.name" />包含</label>
+            </div>
           </fieldset>
+          <div v-for="(key,i) in indexFields" :key="key" class="object-actions">
+            <span>{{ i+1 }} · {{ key }}</span><span class="spacer"></span>
+            <button type="button" class="icon-button" aria-label="上移索引字段" :disabled="!i" @click="indexFields.splice(i-1,2,key,indexFields[i-1])"><AppIcon name="ArrowUp" /></button>
+            <button type="button" class="icon-button" aria-label="下移索引字段" :disabled="i+1 === indexFields.length" @click="indexFields.splice(i,2,indexFields[i+1],key)"><AppIcon name="ArrowDown" /></button>
+          </div>
           <label class="index-unique"><input v-model="indexUnique" type="checkbox" />唯一索引</label>
         </template>
         <div v-else-if="design.kind === 'add' || design.kind === 'edit'" class="form-grid">
@@ -299,6 +362,7 @@ async function applyChange() {
         <p v-if="generating" role="status">正在读取字段定义…</p>
         <p v-if="designError" class="error-text" role="alert">{{ designError }}</p>
         <footer class="dialog-actions">
+          <button v-if="previewSql && !['move','drop'].includes(design.kind)" class="button" type="button" :disabled="applying" @click="previewSql = ''">返回编辑</button>
           <span class="spacer"></span>
           <button class="button" type="button" :disabled="generating || applying" @click="design = undefined">取消</button>
           <button v-if="previewSql" class="button" :class="design.kind === 'drop' ? 'danger' : 'primary'"

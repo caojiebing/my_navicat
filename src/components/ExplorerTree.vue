@@ -139,8 +139,8 @@ async function drop(event: DragEvent, node: CatalogNode) {
     </div>
     <label class="tree-search">
       <AppIcon name="Search" />
-      <input ref="search" v-model="store.filter" type="search" placeholder="筛选连接和已加载对象" aria-label="筛选资源" />
-      <kbd v-if="!store.filter">Ctrl F</kbd>
+      <input ref="search" v-model="store.filter" type="search" placeholder="搜索对象" title="搜索连接、已加载对象及表备注 (Ctrl+Shift+F)" aria-label="筛选资源" />
+      <kbd v-if="!store.filter">Ctrl ⇧ F</kbd>
     </label>
     <div v-if="store.started && !store.tree.length" class="explorer-empty">
       <AppIcon :name="store.filter ? 'Search' : 'Cable'" :size="22" />

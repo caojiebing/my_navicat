@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DataPilot",
-  "version": "0.4.1",
+  "version": "0.14.0",
   "identifier": "com.datapilot.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -21,6 +21,11 @@
       }
     ],
     "security": {
+      "capabilities": [{
+        "identifier": "main-close",
+        "windows": ["main"],
+        "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-destroy"]
+      }],
       "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     }
   },

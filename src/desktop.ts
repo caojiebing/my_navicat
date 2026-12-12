@@ -1,5 +1,5 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
-import type { CatalogRequest, Draft, ExportProgress, ExportResult, ExportTarget, Field, GridOptions, IndexColumn, Profile, QueryObject, QueryResult, Relation, RowEdit, Settings, TablePage } from './model'
+import type { CatalogRequest, Draft, ExportProgress, ExportResult, ExportTarget, Field, GridOptions, IndexColumn, Profile, QueryObject, QueryResult, Relation, RowEdit, Settings, TableInfo, TablePage } from './model'
 
 interface Bootstrap {
   profiles: Profile[]
@@ -30,10 +30,20 @@ export const desktop = {
   close: (id: string) => call<void>('close_connection', { id }),
   cancel: (requestId: string) => call<void>('cancel_request', { requestId }),
   catalog: (id: string, request: CatalogRequest) => call<string[]>('load_catalog', { id, request }),
+  tableInfo: (id: string, database: string, schema: string | null) =>
+    call<TableInfo[]>('load_table_info', { id, database, schema }),
   tablePage: (id: string, table: Relation, page: number, size: number, options?: GridOptions) =>
     call<TablePage>('load_table_page', { id, table, page, size, options }),
+  scheduledBackup: (id: string, database: string, requestId: string) =>
+    call<ExportResult>('scheduled_backup', { id, database, requestId }),
   exportSql: (id: string, requestId: string, target: ExportTarget, onProgress?: (update: ExportProgress) => void) =>
     call<ExportResult | null>('export_sql', { id, requestId, target, progress: onProgress ? new Channel(onProgress) : undefined }),
+  inspect: (id: string, table: Relation, kind: string) =>
+    call<(string | null)[][]>('inspect_objects', { id, table, kind }),
+  visualSql: (id: string, design: import('./visual-query').VisualQuery) =>
+    call<string>('visual_sql', { id, design }),
+  designSql: (id: string, table: Relation, change: Record<string, unknown>) =>
+    call<string>('design_sql', { id, table, change }),
   loadStructure: (id: string, table: Relation) => call<Field[]>('load_structure', { id, table }),
   loadIndexes: (id: string, table: Relation) => call<IndexColumn[]>('load_indexes', { id, table }),
   viewDefinition: (id: string, view: Relation) => call<string>('load_view_definition', { id, view }),
@@ -43,15 +53,24 @@ export const desktop = {
     call<void>('delete_table_row', { id, table, keyColumns, key }),
   rowSql: (table: Relation, data: TablePage, index: number, kind: 'INSERT' | 'UPDATE' | 'SELECT') =>
     call<string>('copy_row_sql', { table, engine: data.engine, columns: data.sqlColumns, row: data.rows[index], kind }),
+  saveRows: (id: string, table: Relation, edits: RowEdit[]) =>
+    call<void>('save_table_rows', { id, table, edits }),
   saveRow: (id: string, table: Relation, edit: RowEdit) =>
     call<void>('save_table_row', { id, table, edit }),
   tableDdl: (id: string, table: Relation) => call<string>('load_table_ddl', { id, table }),
   exportTableCsv: (id: string, requestId: string, table: Relation, options: GridOptions) =>
     call<ExportResult | null>('export_table_csv', { id, requestId, table, options }),
+  loadLibrary: () => call<string | null>('load_query_library'),
+  saveLibrary: (value: string) => call<void>('save_query_library', { value }),
+  fullCsv: (id: string) => call<boolean>('export_full_query', { id }),
+  releaseCsv: (id: string) => call<void>('release_query_csv', { id }),
+  plan: (id: string, requestId: string, database: string, sql: string) =>
+    call<QueryResult>('run_query', { id, requestId, database, sql, plan: true }),
   exportQueryCsv: (columns: string[], rows: Array<Array<string | null>>) =>
     call<boolean>('export_query_csv', { columns, rows }),
+  saveDiagram: (svg: string) => call<boolean>('save_diagram', { svg }),
   saveSql: (sql: string) => call<boolean>('save_sql_file', { sql }),
   openSql: () => call<string | null>('open_sql_file'),
-  query: (id: string, requestId: string, database: string, sql: string) =>
-    call<QueryResult>('run_query', { id, requestId, database, sql }),
+  query: (id: string, requestId: string, database: string, sql: string, parameters?: string[]) =>
+    call<QueryResult>('run_query', { id, requestId, database, sql, parameters }),
 }

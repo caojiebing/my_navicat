@@ -4,8 +4,8 @@ use serde::Deserialize;
 
 use crate::{
     dataset::{
-        ident, invalid, key_predicates, text_equals, write_one, writes_are_transactional, Column,
-        Relation,
+        ident, invalid, key_predicates, text_equals, write_batch, writes_are_transactional, Column,
+        Relation, Statement,
     },
     driver::Driver,
     metadata,
@@ -131,12 +131,52 @@ pub async fn save(
     driver: &mut Driver,
     engine: Engine,
     table: &Relation,
-    edit: &RowEdit,
+    edits: &[RowEdit],
 ) -> Result<()> {
+    if edits.is_empty() || edits.len() > 1000 {
+        return Err(invalid("每次提交限 1 到 1000 行"));
+    }
     let columns = metadata::columns(driver, engine, table).await?;
     if !writes_are_transactional(driver, engine, table).await? {
         return Err(invalid("此表不支持事务编辑"));
     }
+    let mut keys = HashSet::new();
+    let mut statements = Vec::with_capacity(edits.len());
+    let inserting = matches!(edits.first(), Some(RowEdit::Insert { .. }));
+    for edit in edits {
+        if inserting != matches!(edit, RowEdit::Insert { .. }) {
+            return Err(invalid("不能同时提交新增和更新"));
+        }
+        if !inserting && edits.len() > 1 {
+            let RowEdit::Update { key, values, .. } = edit else {
+                return Err(invalid("批量编辑只支持更新已有记录"));
+            };
+            if !keys.insert(key)
+                || values.iter().any(|value| {
+                    columns
+                        .iter()
+                        .any(|c| c.primary.is_some() && c.name == value.column)
+                })
+            {
+                return Err(invalid("批量编辑不能重复定位记录或更改主键"));
+            }
+        }
+        statements.push(prepare(engine, table, &columns, edit)?);
+    }
+    if engine == Engine::Mysql {
+        driver.execute_fixed(
+            "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_ALL_TABLES')"
+        ).await?;
+    }
+    write_batch(driver, engine, &statements).await
+}
+
+fn prepare<'a>(
+    engine: Engine,
+    table: &Relation,
+    columns: &[Column],
+    edit: &'a RowEdit,
+) -> Result<Statement<'a>> {
     let values = match edit {
         RowEdit::Insert { values } | RowEdit::Update { values, .. } => values,
     };
@@ -186,7 +226,7 @@ pub async fn save(
                 return Err(invalid("没有待保存的字段"));
             }
             let mut predicates =
-                key_predicates(engine, &columns, key_columns, key, parameters.len())?;
+                key_predicates(engine, columns, key_columns, key, parameters.len())?;
             parameters.extend(key.iter().map(|value| Some(value.as_str())));
             for ((value, column), name) in values.iter().zip(fields).zip(&names) {
                 let condition = match value.previous.as_deref() {
@@ -208,10 +248,5 @@ pub async fn save(
             format!("UPDATE {qualified} SET {assignments} WHERE {predicates}")
         }
     };
-    if engine == Engine::Mysql {
-        driver.execute_fixed(
-            "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_ALL_TABLES')"
-        ).await?;
-    }
-    write_one(driver, engine, &query, &parameters).await
+    Ok((query, parameters))
 }

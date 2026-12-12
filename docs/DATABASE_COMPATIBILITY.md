@@ -1,5 +1,123 @@
 # 数据库功能支持矩阵
 
+### 0.14.0 查询与维护
+
+| 引擎 | 命名文本参数绑定 | 索引和约束来源 |
+| --- | --- | --- |
+| MySQL | 独立查询连接上用 SET 绑定会话变量 | information_schema.STATISTICS、REFERENTIAL_CONSTRAINTS、CHECK_CONSTRAINTS，建议 MySQL 8.0.16 以上 |
+| PostgreSQL | 独立查询连接上绑定 set_config，用 current_setting 取值 | pg_index、pg_constraint |
+| SQL Server | Tiberius @P1 等绑定参数 | sys.indexes、sys.foreign_keys、sys.check_constraints |
+
+- 参数名由英文字母或下划线开头，可含数字，最长 64 字符。最多 64 个不同参数，单值最多 64 KiB。按文本传输，空白输入表示空串。数字和日期可在 SQL 中显式转换。不要与内部变量 @datapilot_p0、datapilot.p0 或 @P1 混用。不支持标识符替换、GO 多批或参数计划预览。
+- 按架构、表、名称及类型匹配索引和约束。支持普通列索引、主键、唯一约束和库内外键的新增预览。CHECK 表达式仅比对，复杂索引和同名差异需人工核对。未完整比较聚集方式、存储选项、排序规则和表达式细节。脚本不预检存量行唯一性、孤立记录与依赖顺序，打开编辑器不执行。
+- 会话总数和活跃数按可见 ID 去重。活跃状态采用 MySQL Query、Execute，PostgreSQL active，SQL Server running、runnable、suspended 等。可见范围受权限限制。自动刷新默认为关闭，页面隐藏或上次请求未完成时跳过。
+- ER 布局按连接和数据库保存在查询库。SVG 导出限当前筛选显示的表，最大 8 MiB。批量粘贴仅操作当前页可编辑的完整非主键单元格，换页保留暂存修改并清空当前页撤销记录。
+
+### 0.13.0 元数据和维护
+
+| 连接 | 关系和字段 | 会话 | 锁等待 |
+| --- | --- | --- | --- |
+| MySQL | information_schema | PROCESSLIST | MySQL 8 performance_schema.data_lock_waits |
+| PostgreSQL | pg_class、pg_attribute、pg_constraint，排除分区子表 | pg_stat_activity | pg_blocking_pids |
+| SQL Server | sys.tables、sys.columns、sys.foreign_key_columns | dm_exec_sessions 和 dm_exec_requests | dm_exec_requests 锁等待 |
+
+- 会话和等待按服务器账户可见范围展示，可能跨库。持续秒数取 MySQL 当前状态时长、PostgreSQL 状态变更至今、SQL Server 当前请求或空闲时长。只读查看，不终止会话。权限不足可能返回部分数据或错误。
+- ER 图一次显示最多 60 张表。仅展示已定义且两端可见的同库外键。复用索引保留普通字段、顺序、包含列和唯一性，默认升序，不复制方法和过滤表达式。
+- 同引擎字段比对按名称精确匹配，比较可见字段类型、可空性、默认值及部分生成属性。未覆盖完整表定义、注释、排序规则、索引或约束。仅为目标已有表缺少的受支持类型、无默认值的可空普通字段生成 ADD。来源列权限和返回的元数据会影响结果。
+
+### 0.12.0 组合查询
+
+MySQL、PostgreSQL、SQL Server 均支持复合等值关联、UNION、UNION ALL、IN 和 NOT IN。只接收同一连接、同一数据库下显式选择输出列的基础图形化方案快照。按列位置联合，列数必须一致，列类型兼容性由数据库检查。子查询只能输出一列，暂不支持多层组合。
+
+仅主查询应用排序和行数。联合按输出序号排序。SQL Server 使用外层 TOP，联合结果列名为 col1、col2 等。MySQL 和 PostgreSQL 在联合末尾使用 LIMIT。NOT IN 子查询若含 NULL，可能得到空结果，请按需在源方案过滤 NULL。
+
+历史耗时来自已有的 Rust 查询计时，包含驱动执行、传输和收集结果，一次多语句请求计为一个样本。没有额外执行 SQL，不提供单节点运行时间。
+
+### 0.11.0 图形化查询和估算计划
+
+| 数据库 | 返回行数 | 计划来源 | 成本含义 |
+| --- | --- | --- | --- |
+| MySQL | LIMIT | EXPLAIN FORMAT=JSON | 查询块成本、关联前缀累计成本或排序成本 |
+| PostgreSQL | LIMIT | EXPLAIN | cost 区间的总成本 |
+| SQL Server | TOP | SHOWPLAN_ALL | TotalSubtreeCost 子树成本 |
+
+三种方言均支持同库 INNER、LEFT、RIGHT JOIN，每张新增表或视图使用一对字段等值关联。支持 WHERE、COUNT、SUM、AVG、MIN、MAX、GROUP BY、HAVING 和多列排序。行数为 1 至 10,000。
+
+成本是优化器估算值，不能换算成耗时、跨引擎比较或逐节点相加。缺失值显示为横线。计划取决于服务器版本与当前账户权限，本轮未连接真实数据库验证。
+
+### 0.10.0 分批数据工具
+
+三库复用原有分页和参数化事务接口。以下范围更新 0.9.0 的行数限制。
+
+| 操作 | 当前支持范围 |
+| --- | --- |
+| 文件预览 | UTF-8 CSV 至多 64 MiB，单记录解析缓冲最多 8 MiB。XLSX 至多 8 MiB，首张工作表整体解析 |
+| 预览容量 | 每份输入至多 100,000 行、2,000,000 个单元格、33,554,432 个 UTF-16 代码单元，任一超限即停止 |
+| 跨页读取 | 每页 1,000 行，超过一页要求稳定排序与可用主键。重复或缺失键、列或类型变化、截断及特殊字段均阻止继续 |
+| 比对 | 按相同主键匹配，比较同名列的文本值。源表、目标表分次读取，并发修改可能导致偏差 |
+| 写入 | 每批独立事务，最多 1,000 行。仅在当前弹窗中支持暂停与续传。写入结果不明时请先核对该批，已落库的批次不可重试 |
+
+普通表格的跨页编辑仍遵循每次最多 1,000 行的事务限制。
+
+### 0.9.0 本地开发验证，未进行三库实测
+
+| 功能 | MySQL 8 | PostgreSQL | SQL Server |
+| --- | --- | --- | --- |
+| 外键、唯一、数值检查 | 单条 ALTER，检查约束需 8.0.16+ | 单条 ALTER | 重定义时使用 XACT_ABORT 与事务，定义汇总需 STRING_AGG |
+| 索引 | 联合键、降序 | 联合键、降序、INCLUDE | 联合键、降序、INCLUDE |
+| 表属性与高级选项 | 行格式、字段拖动 | 填充因子 | 锁升级策略 |
+| 例程 | SHOW CREATE，DELIMITER | pg_get_functiondef | OBJECT_DEFINITION |
+| 账号、角色与授权 | 读取 mysql.user，创建锁定账户 | pg_roles，创建 NOLOGIN 角色 | 数据库主体，创建 WITHOUT LOGIN 用户 |
+| SSH | Windows OpenSSH 密钥、默认密钥或代理，已信任主机 | 同左 | 同左 |
+| TLS 扩展 | PEM 证书和 PKCS#8 私钥路径 | 同左 | 保留现有 CA、服务器证书模式 |
+| 原生备份与恢复 | 生成 mysqldump/mysql 命令 | 生成 pg_dump/pg_restore 命令 | 生成 BACKUP/RESTORE，使用服务器端文件路径 |
+
+- 约束编辑采用重新定义，需要重新填写键映射。外键支持同库引用、NO ACTION、SET NULL 或 CASCADE。索引、表选项操作可能锁表。账号和例程操作进入 SQL 编辑器后需手动执行，权限由数据库校验。
+- SSH 通过本机回环地址转发，主机名验证要求证书匹配 127.0.0.1。主机地址支持 DNS 和 IPv4。外部命令不复用 SSH 隧道。原生命令未连接外部客户端执行。
+- 导入仅支持 UTF-8 CSV 和 XLSX 第一张工作表，首行为唯一列名，单文件不超过 8 MiB，新增 1–1,000 行。事务内每次仅执行同类新增或更新。跨页提交最多 1,000 行，翻页按主键恢复暂存，撤销限当前页。
+- 表比对检查同名字段的常用属性，记录比对要求一致且可用的主键，仅比较同名列的文本值。跨库传输仅新增，目标表必须已存在。数据比对和传输拒绝超过 1,000 行、截断或含二进制及不支持类型的来源。
+- 计划与查询库一起由 Windows 用户加密保存，应用运行且在线才会执行每日备份。错过时间不补跑。输出为明文 SQL，范围与逻辑导出一致。
+
+### 0.8.0 SQL 工作区（待隔离库实测）
+
+| 数据库 | 当前语句边界示例 | 错误定位依据 | 估算计划 |
+| --- | --- | --- | --- |
+| MySQL | 分号、反引号、# 注释 | 错误文本中的英文行号 | EXPLAIN FORMAT=JSON |
+| PostgreSQL | 分号、美元引用、嵌套注释 | 服务端原始字符位置 | EXPLAIN |
+| SQL Server | 分号、独立 GO 行、方括号 | 服务端行号加批次偏移 | SHOWPLAN_ALL |
+
+仅对单条以 SELECT 开头、内部不含分号或独立 GO 行的查询提供计划，权限由数据库判断。复杂脚本请明确选择执行范围。没有可用错误位置时仅显示错误信息。
+
+三库共享本地查询库、结果预览筛选与排序。预览上限为每集 1,000 行、单元格 4,096 字符、总计约 8 MiB，最多展示 50 个结果集。截断时尝试将完整 CSV 写入临时文件，每次执行的缓存预算约 1 GiB。写入失败或超出预算时对应结果集无法完整导出。
+
+### 0.7.0 组合筛选、排序及编辑（待隔离库实测）
+
+| 能力 | MySQL | PostgreSQL | SQL Server |
+| --- | --- | --- | --- |
+| 多条件筛选 | LOCATE、二进制等值、? 参数 | strpos、C 排序规则、编号参数 | CHARINDEX、二进制等值、编号参数 |
+| 排序与导出 | 多列排序，追加剩余主键 | 同左 | 同左 |
+| 字段编辑 | 日期、可无损表示的日期时间、标准 ENUM、JSON | 日期、可无损表示的无时区时间戳、JSON/JSONB | 日期、可无损表示的 datetime 和 datetime2 |
+
+筛选与排序分别最多 32 项。组合条件按添加顺序加括号，排除非空值保留 NULL，排除 NULL 使用 IS NOT NULL。原有单条件、单列排序参数仍可用。依据数据库的文本投影比较，不进行数值大小比较。
+
+手动批量编辑仅适用于已有事务更新能力的当前页数据，保留原值、完整主键和影响行数检查。禁止变更主键及截断字段。JSON 语法校验后提交原文，最终类型转换和约束由数据库检查。无法可靠解析的枚举、时区和高精度时间使用文本输入。
+
+### 0.6.0 数据网格
+
+三种引擎共用选区及文本剪贴板逻辑。Ctrl+A 只选择当前表页或当前查询已加载的结果，复制使用制表符和 CRLF，NULL 复制为空白。粘贴空白写入空字符串，不会恢复成 NULL。
+
+批量粘贴仅更新本页可编辑单元格，禁止粘贴到主键、截断或只读字段。上限为 1,000 行、50,000 格、400 万字符。无完整主键、非事务表不支持批量更新。MySQL 复用严格模式，PostgreSQL 复用类型转换，SQL Server 复用 XACT_ABORT 和行数检查。每行必须恰好影响一条记录，否则整批请求回滚。真实三库验证待完成。
+
+### 表信息（已实现，待隔离库验证）
+
+| 数据库 | 行数及空间来源 | 备注 | 创建时间 |
+| --- | --- | --- | --- |
+| MySQL | information_schema.TABLES 的 TABLE_ROWS 和数据、索引长度之和 | TABLE_COMMENT | CREATE_TIME |
+| PostgreSQL | pg_class.reltuples 和普通表 pg_total_relation_size，不汇总分区父表空间 | obj_description | 不展示 |
+| SQL Server | sys.partitions 堆或聚集索引行数及 sys.allocation_units 已用页 | MS_Description | sys.tables.create_date |
+
+行数按估算展示，统计缺失显示破折号。统计失败保留名称列表。搜索范围限于已加载目录，不扫描业务数据。
+
 新建表的字段备注使用 MySQL `COMMENT`、PostgreSQL `COMMENT ON COLUMN` 和 SQL Server `MS_Description`。SQL Server 有备注时使用独立事务，需先结束现有事务。
 
 三种数据库的行内保存沿用单行事务、原主键及原字段值校验。复制 SQL 仅读取已加载数据，UPDATE 和 SELECT 需要可用行键，涉及截断值时禁用对应语句。UPDATE 排除主键，写入语句跳过生成列。INSERT 保留 MySQL 自增值，跳过 SQL Server 和 PostgreSQL 的标识列。PostgreSQL 使用当前数据库内的架构限定名。
