@@ -394,11 +394,11 @@ fn hex(bytes: impl IntoIterator<Item = u8>) -> String {
     output
 }
 
-fn sql_value(engine: Engine, column: &Column, cell: Option<&str>) -> Result<String> {
+pub(crate) fn sql_value(engine: Engine, binary: bool, cell: Option<&str>) -> Result<String> {
     let Some(value) = cell else {
         return Ok("NULL".into());
     };
-    if engine != Engine::Postgres && column.binary(engine) {
+    if engine != Engine::Postgres && binary {
         if !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(database_error("数据库返回了无效的二进制字段"));
         }
@@ -699,7 +699,9 @@ async fn stream_data(
                 let values = columns
                     .iter()
                     .zip(&row)
-                    .map(|(column, value)| sql_value(engine, column, value.as_deref()))
+                    .map(|(column, value)| {
+                        sql_value(engine, column.binary(engine), value.as_deref())
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 write!(writer, "{prefix}(").map_err(file_error)?;
                 for (index, value) in values.iter().enumerate() {

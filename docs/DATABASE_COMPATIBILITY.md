@@ -1,5 +1,11 @@
 # 数据库功能支持矩阵
 
+新建表的字段备注使用 MySQL `COMMENT`、PostgreSQL `COMMENT ON COLUMN` 和 SQL Server `MS_Description`。SQL Server 有备注时使用独立事务，需先结束现有事务。
+
+三种数据库的行内保存沿用单行事务、原主键及原字段值校验。复制 SQL 仅读取已加载数据，UPDATE 和 SELECT 需要可用行键，涉及截断值时禁用对应语句。UPDATE 排除主键，写入语句跳过生成列。INSERT 保留 MySQL 自增值，跳过 SQL Server 和 PostgreSQL 的标识列。PostgreSQL 使用当前数据库内的架构限定名。
+
+MySQL、SQL Server 和 PostgreSQL 共用无图标的 SQL 补全列表，方言规则不变。
+
 浅色和深色主题的黑白按钮配色适用于下列全部数据库引擎。
 
 | 功能 | MySQL | SQL Server | PostgreSQL |

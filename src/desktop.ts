@@ -41,6 +41,8 @@ export const desktop = {
   queryColumns: (id: string, table: Relation) => call<string[]>('load_query_columns', { id, table }),
   deleteRow: (id: string, table: Relation, keyColumns: string[], key: string[]) =>
     call<void>('delete_table_row', { id, table, keyColumns, key }),
+  rowSql: (table: Relation, data: TablePage, index: number, kind: 'INSERT' | 'UPDATE' | 'SELECT') =>
+    call<string>('copy_row_sql', { table, engine: data.engine, columns: data.sqlColumns, row: data.rows[index], kind }),
   saveRow: (id: string, table: Relation, edit: RowEdit) =>
     call<void>('save_table_row', { id, table, edit }),
   tableDdl: (id: string, table: Relation) => call<string>('load_table_ddl', { id, table }),

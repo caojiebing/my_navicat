@@ -35,6 +35,7 @@ export function columnTypeWithSize(engine: Engine, dataType: string, dimensions:
 
 export interface NewTableColumn {
   name: string
+  comment?: string
   dataType: string
   dimensions: string
   nullable: boolean
@@ -57,6 +58,9 @@ export function createTableSql(engine: Engine, table: Relation, columns: NewTabl
   const namespace = engine === 'mysql' ? table.database : table.schema
   if (!namespace) throw new Error('请选择表所在的架构。')
   if (!columns.length) throw new Error('请至少新增一个字段。')
+  const target = `${quote(namespace)}.${quote(name)}`
+  const comments: string[] = []
+  const unicode = (text: string) => "N'" + text.replaceAll("'", "''") + "'"
   const used = new Set<string>()
   const keys: string[] = []
   const definitions = columns.map((column, index) => {
@@ -67,10 +71,33 @@ export function createTableSql(engine: Engine, table: Relation, columns: NewTabl
     if (!columnTypes[engine].includes(column.dataType)) throw new Error(`第 ${index + 1} 行数据类型无效。`)
     const type = columnTypeWithSize(engine, column.dataType, column.dimensions)
     if (column.primary) keys.push(quote(field))
-    return `${quote(field)} ${type} ${column.nullable && !column.primary ? 'NULL' : 'NOT NULL'}`
+    const definition = `${quote(field)} ${type} ${column.nullable && !column.primary ? 'NULL' : 'NOT NULL'}`
+    const comment = column.comment?.trim()
+    if (!comment) return definition
+    if (/[\0\r\n]/.test(comment) || (engine === 'mysql' && Array.from(comment).length > 1024)
+      || (engine === 'sqlServer' && comment.length > 3750)) {
+      throw new Error(`第 ${index + 1} 行备注含无效字符或超过长度限制。`)
+    }
+    if (engine === 'sqlServer') {
+      comments.push(`EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value=${unicode(comment)},`
+        + ` @level0type=N'SCHEMA', @level0name=${unicode(namespace)}, @level1type=N'TABLE', @level1name=${unicode(name)},`
+        + ` @level2type=N'COLUMN', @level2name=${unicode(field)};`)
+    } else {
+      const literal = "'" + comment.replaceAll('\\', '\\\\').replaceAll("'", "''") + "'"
+      if (engine === 'mysql') return definition + ' COMMENT ' + literal
+      comments.push(`COMMENT ON COLUMN ${target}.${quote(field)} IS E${literal};`)
+    }
+    return definition
   })
   if (keys.length) definitions.push(`PRIMARY KEY (${keys.join(', ')})`)
-  return `CREATE TABLE ${quote(namespace)}.${quote(name)} (\n  ${definitions.join(',\n  ')}\n);`
+  const create = `CREATE TABLE ${target} (\n  ${definitions.join(',\n  ')}\n);`
+  const script = [create, ...comments].join('\n')
+  if (engine !== 'sqlServer' || !comments.length) return script
+  return [
+    "IF @@TRANCOUNT > 0 THROW 50000, N'请先结束当前事务。', 1;",
+    'BEGIN TRY', 'BEGIN TRANSACTION;', script, 'COMMIT TRANSACTION;', 'END TRY',
+    'BEGIN CATCH', 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;', 'THROW;', 'END CATCH;',
+  ].join('\n')
 }
 
 // Read top-level entries of SHOW CREATE TABLE, including quoted or multiline definitions.

@@ -10,6 +10,7 @@ mod metadata;
 mod model;
 mod query;
 mod row_edit;
+mod row_sql;
 mod session;
 mod store;
 
@@ -543,6 +544,7 @@ fn main() {
             load_query_columns,
             delete_table_row,
             save_table_row,
+            row_sql::copy_row_sql,
             load_table_ddl,
             export_table_csv,
             export_query_csv,

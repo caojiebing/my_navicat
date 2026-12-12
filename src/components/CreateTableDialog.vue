@@ -11,7 +11,7 @@ const emit = defineEmits<{ close: []; created: [name: string, schema: string | n
 
 let nextId = 0
 function blankColumn() {
-  return { id: ++nextId, name: '', dataType: columnTypes[props.engine][0], dimensions: '', nullable: true, primary: false }
+  return { id: ++nextId, name: '', comment: '', dataType: columnTypes[props.engine][0], dimensions: '', nullable: true, primary: false }
 }
 
 const name = ref('')
@@ -86,7 +86,7 @@ function edit() {
 </script>
 
 <template>
-  <AppDialog title="新建表" :busy="applying" @dismiss="!applying && emit('close')">
+  <AppDialog title="新建表" wide :busy="applying" @dismiss="!applying && emit('close')">
     <form class="prompt-body" @submit.prevent="prepare">
       <div v-show="!preview">
         <div class="form-grid">
@@ -103,7 +103,7 @@ function edit() {
           <table class="object-table create-table-grid" aria-label="新表字段">
             <thead><tr>
               <th scope="col">字段名</th><th scope="col">数据类型</th><th scope="col">长度 / 精度</th>
-              <th scope="col">允许 NULL</th><th scope="col">主键</th><th scope="col">操作</th>
+              <th scope="col">允许 NULL</th><th scope="col">主键</th><th scope="col">备注</th><th scope="col">操作</th>
             </tr></thead>
             <tbody>
               <tr v-for="(row, index) in rows" :key="row.id">
@@ -118,6 +118,7 @@ function edit() {
                 <td><input type="checkbox" :checked="row.nullable && !row.primary" :disabled="row.primary"
                   :aria-label="`第 ${index + 1} 行允许 NULL`" @change="row.nullable = ($event.target as HTMLInputElement).checked" /></td>
                 <td><input v-model="row.primary" type="checkbox" :aria-label="`第 ${index + 1} 行主键`" /></td>
+                <td><input v-model="row.comment" :aria-label="`第 ${index + 1} 行备注`" :title="row.comment" /></td>
                 <td class="structure-actions">
                   <button class="icon-button" type="button" title="在当前行上方插入字段" :aria-label="`在第 ${index + 1} 行上方插入字段`"
                     @click="insertRow(index)"><AppIcon name="ArrowUp" /></button>

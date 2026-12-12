@@ -68,3 +68,16 @@ it('quotes index names and fields and preserves the chosen key order', () => {
     .toBe('CREATE INDEX [ix] ON [dbo].[records] ([id]]key]);')
   expect(() => createIndexSql('mysql', table, 'ix', [], false)).toThrow('至少')
 })
+
+it('writes escaped field comments in each dialect and skips blank comments', () => {
+  const field = { name: "user's", dataType: 'bigint', dimensions: '', nullable: true, primary: false, comment: "用户's\\ID" }
+  expect(createTableSql('mysql', table, [field])).toContain("NULL COMMENT '用户''s\\\\ID'")
+  expect(createTableSql('postgres', { ...table, schema: 'public' }, [field]))
+    .toContain(`COMMENT ON COLUMN "public"."records"."user's" IS E'用户''s\\\\ID';`)
+  const sql = createTableSql('sqlServer', { ...table, schema: "d'bo" }, [field])
+  expect(sql).toContain("@name=N'MS_Description', @value=N'用户''s\\ID'")
+  expect(sql).toContain("@level0name=N'd''bo'")
+  expect(sql).toContain("@level2name=N'user''s'")
+  expect(createTableSql('mysql', table, [{ ...field, comment: '  ' }])).not.toContain('COMMENT')
+  expect(() => createTableSql('mysql', table, [{ ...field, comment: '字'.repeat(1025) }])).toThrow('备注')
+})

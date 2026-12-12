@@ -81,3 +81,63 @@ it('applies filtering before pagination and saves a NULL edit with the original 
   })
   view.unmount()
 })
+
+it('copies SQL for the right-clicked row and blocks incomplete previews', async () => {
+  const table = { database: 'lab', schema: null, name: 'demo' }
+  const data = {
+    columns: ['id', 'v'], rows: [['1', 'long…'], ['2', 'ok']], keyColumns: ['id'],
+    rowKeys: [['1'], ['2']], hasNext: false, stableOrder: true, shortened: true, truncated: { 0: [1] },
+    sqlColumns: ['id', 'v'].map(name => ({ name, primary: name === 'id', writable: true, binary: false, unsupported: false })),
+  }
+  vi.spyOn(desktop, 'tablePage').mockResolvedValue(data)
+  const sql = vi.spyOn(desktop, 'rowSql').mockResolvedValue('UPDATE demo SET v=1 WHERE id=2;')
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const view = mount(TableData, { props: { profileId: 'lab', table, refreshKey: 0 } })
+  try {
+    await flushPromises()
+    await view.get('.data-pick-row').trigger('contextmenu')
+    const item = (kind: string) => view.findAll('[role=menuitem]').find(b => b.text().includes(kind))!
+    expect(item('INSERT').attributes()).toHaveProperty('disabled')
+    expect(item('UPDATE').attributes()).toHaveProperty('disabled')
+    await view.get('tbody tr:nth-child(2) td').trigger('contextmenu')
+    await item('UPDATE').trigger('click')
+    await flushPromises()
+    expect(sql).toHaveBeenCalledWith(table, data, 1, 'UPDATE')
+    expect(writeText).toHaveBeenCalledWith('UPDATE demo SET v=1 WHERE id=2;')
+  } finally {
+    view.unmount()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('keeps failed inline changes for retry and submits only changed fields', async () => {
+  const table = { database: 'lab', schema: null, name: 'demo' }
+  vi.spyOn(desktop, 'tablePage').mockResolvedValue({
+    columns: ['id', 'body', 'note'], rows: [['1', null, 'keep']], keyColumns: ['id'],
+    rowKeys: [['1']], hasNext: false, stableOrder: true, shortened: false, editableColumns: ['body', 'note'],
+  })
+  const save = vi.spyOn(desktop, 'saveRow').mockRejectedValueOnce(new Error('冲突')).mockResolvedValue(undefined)
+  const view = mount(TableData, { props: { profileId: 'lab', table, refreshKey: 0 } })
+  await flushPromises()
+  const cells = view.findAll('tbody td')
+  await cells[0].trigger('dblclick')
+  expect(view.find('textarea').exists()).toBe(false)
+  await cells[1].trigger('dblclick')
+  await view.get('textarea').setValue('新值')
+  await view.get('textarea').trigger('keydown', { key: 'Enter' })
+  await flushPromises()
+  expect(view.get('[role=alert]').text()).toContain('冲突')
+  expect(view.get('textarea').element.value).toBe('新值')
+  await view.get('textarea').trigger('keydown', { key: 's', ctrlKey: true })
+  await flushPromises()
+  expect(save).toHaveBeenCalledTimes(2)
+  expect(save).toHaveBeenLastCalledWith('lab', table, {
+    mode: 'update', keyColumns: ['id'], key: ['1'], values: [{ column: 'body', value: '新值', previous: null }],
+  })
+  expect(view.find('textarea').exists()).toBe(false)
+  await cells[1].trigger('dblclick')
+  await view.get('textarea').trigger('keydown', { key: 'Escape' })
+  expect(view.find('textarea').exists()).toBe(false)
+  view.unmount()
+})

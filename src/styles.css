@@ -247,11 +247,12 @@ button.tree-arrow:hover { background: var(--hover); }
 .prompt-body :is(.index-fields, .index-unique) input { width: auto; height: auto; accent-color: var(--accent); }
 .design-preview { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .create-table-scroll { max-height: min(42vh, 320px); overflow: auto; }
-.create-table-grid { min-width: 470px; }
+.create-table-grid { min-width: 680px; }
 .object-table.create-table-grid :is(th, td) { padding: 3px 4px; }
-.object-table.create-table-grid th:nth-child(2) { width: 110px; }
-.create-table-grid th:nth-child(3) { width: 76px; }
-.create-table-grid th:nth-child(4) { width: 66px; }
+.object-table.create-table-grid th:nth-child(2) { width: 140px; }
+.create-table-grid th:nth-child(3) { width: 100px; }
+.create-table-grid th:nth-child(4) { width: 86px; }
+.object-table.create-table-grid :is(th, td):is(:nth-child(4), :nth-child(5)) { text-align: center; }
 .create-table-grid th:nth-child(5) { width: 43px; }
 .create-table-grid th:last-child { width: 58px; }
 .create-table-grid :is(input, select) { --control: 27px; }
@@ -328,6 +329,7 @@ button.tree-arrow:hover { background: var(--hover); }
   width: min(540px, calc(100% - 32px)); max-height: calc(100% - 24px); padding: 0; color: var(--text);
   border: 1px solid var(--line-deep); border-radius: 7px; background: var(--panel); box-shadow: var(--shadow);
 }
+.dialog.wide { width: min(780px, calc(100% - 32px)); }
 .dialog.compact { width: min(440px, calc(100% - 32px)); }
 .dialog::backdrop { background: #17251f65; }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; min-height: 41px; padding: 0 10px 0 16px; border-bottom: 1px solid var(--line); background: var(--chrome); }

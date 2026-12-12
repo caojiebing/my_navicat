@@ -248,6 +248,8 @@ impl Column {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TablePage {
+    pub sql_columns: Vec<crate::row_sql::SqlColumn>,
+    pub engine: Engine,
     pub columns: Vec<String>,
     pub rows: Vec<TextRow>,
     pub has_next: bool,
@@ -700,6 +702,11 @@ pub async fn read_grid(
         }
     }
     Ok(TablePage {
+        engine,
+        sql_columns: columns
+            .iter()
+            .map(|c| crate::row_sql::SqlColumn::new(c, engine))
+            .collect(),
         key_columns: primary
             .iter()
             .map(|&index| columns[index].name.clone())

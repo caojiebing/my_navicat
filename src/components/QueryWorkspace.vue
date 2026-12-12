@@ -132,7 +132,7 @@ onMounted(async () => {
       fontSize: 14, minimap: { enabled: false }, scrollBeyondLastLine: false, editContext: false,
       wordBasedSuggestions: 'off', quickSuggestions: { other: 'on', comments: 'off', strings: 'off' },
       quickSuggestionsDelay: 130, acceptSuggestionOnCommitCharacter: false,
-      suggest: { insertMode: 'replace', matchOnWordStartOnly: false },
+      suggest: { insertMode: 'replace', matchOnWordStartOnly: false, showIcons: false },
       padding: { top: 9 }, scrollbar: { alwaysConsumeMouseWheel: false },
     })
     completionProvider = registerSqlSuggestions(monaco, model, queryScope, suggestions, () => alive && props.active)

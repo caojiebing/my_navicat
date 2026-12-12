@@ -33,6 +33,8 @@ export type ExportProgress =
   | { phase: 'writing'; completedTables: number; totalTables: number; table: string; rows: number }
 
 export interface TablePage {
+  engine?: Engine
+  sqlColumns?: { name: string; primary: boolean; writable: boolean; binary: boolean; unsupported: boolean }[]
   columns: string[]
   rows: Array<Array<string | null>>
   hasNext: boolean

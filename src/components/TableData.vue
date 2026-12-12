@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onScopeDispose, ref, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
 import { desktop } from '../desktop'
 import { errorLabel, failure, type Failure, type GridFilter, type GridOptions, type Relation, type TablePage } from '../model'
 import AppIcon from './AppIcon.vue'
 import AppDialog from './AppDialog.vue'
+import ActionMenu, { type MenuItem } from './ActionMenu.vue'
 import RowEditor from './RowEditor.vue'
 
 const props = defineProps<{ profileId: string; table: Relation; refreshKey: number; gridOptions?: GridOptions }>()
@@ -36,7 +37,11 @@ const bottom = computed(() => Math.max(0, (result.value?.rows.length ?? 0) - sta
 const offset = computed(() => (page.value - 1) * size.value)
 const selectedKey = computed(() => selected.value === undefined ? undefined : result.value?.rowKeys?.[selected.value])
 const selectedRow = computed(() => selected.value === undefined ? undefined : result.value?.rows[selected.value])
-const ready = computed(() => !!result.value && !busy.value && !error.value)
+const menu = ref<{ x: number; y: number }>()
+const draft = ref<{ row: number; column: number; cells: (string | null)[] }>()
+const saving = ref(false)
+const locked = computed(() => busy.value || !!draft.value)
+const ready = computed(() => !draft.value && !!result.value && !busy.value && !error.value)
 const editable = computed(() => ready.value && !!selectedKey.value && result.value?.columns.some((column, index) =>
   result.value?.editableColumns?.includes(column) && !result.value?.truncated?.[selected.value!]?.includes(index)
 ))
@@ -49,8 +54,88 @@ const filterSummary = computed(() => {
   return label + (rule.value ? ' ' + rule.value : ' 空字符串')
 })
 
-async function load(targetPage: number, targetSize = size.value) {
-  if (targetPage < 1) return
+function openMenu(event: MouseEvent, index: number) {
+  if (!ready.value) return
+  selected.value = index
+  menu.value = { x: event.clientX, y: event.clientY }
+}
+
+const items = computed<MenuItem[]>(() => {
+  const data = result.value!
+  const index = selected.value!
+  const columns = data.sqlColumns ?? []
+  const complete = (i: number) => !data.truncated?.[index]?.includes(i)
+  const keyed = !!selectedKey.value && columns.some(c => c.primary)
+  const canWrite = (update: boolean) => {
+    const indexes = columns.flatMap((c, i) => c.writable && !(update && c.primary) ? [i] : [])
+    return indexes.length > 0 && indexes.every(complete)
+  }
+  return [
+    { label: '复制选中行', icon: 'Copy', action: () => copyRow() },
+    { label: '复制为 INSERT 语句', icon: 'Plus', disabled: !canWrite(false), action: () => copyRow('INSERT') },
+    { label: '复制为 UPDATE 语句', icon: 'Pencil', disabled: !keyed || !canWrite(true), action: () => copyRow('UPDATE') },
+    { label: '复制为 SELECT 语句', icon: 'Search', disabled: !keyed, action: () => copyRow('SELECT') },
+    { label: '编辑选中行', divider: true, icon: 'Pencil', disabled: !editable.value, action: () => editRow() },
+    { label: '删除选中行', icon: 'Trash2', danger: true, disabled: !selectedKey.value, action: confirmDelete },
+  ]
+})
+
+function writable(row: number, column: number) {
+  const data = result.value
+  return data?.rowKeys?.[row] && data.editableColumns?.includes(data.columns[column]) &&
+    !data.truncated?.[row]?.includes(column)
+}
+
+async function beginEdit(row: number, column: number) {
+  if (!ready.value || !result.value) return
+  selected.value = row
+  if (!writable(row, column)) {
+    notice.value = selectedKey.value ? '该字段只读或内容已截断' : '缺少可用于编辑的完整主键'
+    return
+  }
+  notice.value = ''
+  actionError.value = undefined
+  draft.value = { row, column, cells: [...result.value.rows[row]] }
+  await nextTick()
+  const input = grid.value?.querySelector<HTMLTextAreaElement>('textarea[data-column="' + column + '"]')
+  input?.focus()
+  input?.select()
+}
+
+function cancelEdit() {
+  if (saving.value) return
+  draft.value = undefined
+  actionError.value = undefined
+  notice.value = ''
+}
+
+async function saveEdit() {
+  const edit = draft.value
+  const data = result.value
+  const key = data?.rowKeys?.[edit?.row ?? -1]
+  if (!edit || !data || !key || saving.value) return
+  const values = edit.cells.flatMap((value, i) => {
+    const previous = data.rows[edit.row][i]
+    return value === previous ? [] : [{ column: data.columns[i], value, previous }]
+  })
+  if (!values.length) return cancelEdit()
+  saving.value = true
+  actionError.value = undefined
+  try {
+    await desktop.saveRow(props.profileId, props.table, { mode: 'update', keyColumns: data.keyColumns ?? [], key, values })
+    draft.value = undefined
+    notice.value = '已保存记录'
+    await load(page.value, size.value, true)
+  } catch (cause) {
+    actionError.value = failure(cause)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function load(targetPage: number, targetSize = size.value, preserveScroll = false) {
+  if (targetPage < 1 || draft.value) return
+  menu.value = undefined
   const token = ++request
   landing.value = { page: targetPage, size: targetSize }
   busy.value = true
@@ -62,8 +147,10 @@ async function load(targetPage: number, targetSize = size.value) {
       ? desktop.tablePage(props.profileId, props.table, targetPage, targetSize, settings)
       : desktop.tablePage(props.profileId, props.table, targetPage, targetSize))
     if (token !== request) return
-    if (grid.value) grid.value.scrollTop = 0
-    scroll.value = 0
+    if (!preserveScroll) {
+      if (grid.value) grid.value.scrollTop = 0
+      scroll.value = 0
+    }
     result.value = data
     page.value = targetPage
     size.value = targetSize
@@ -132,14 +219,16 @@ function rowSaved() {
   void load(page.value)
 }
 
-async function copyRow() {
-  if (!selectedRow.value) return
+async function copyRow(kind?: 'INSERT' | 'UPDATE' | 'SELECT') {
+  if (!selectedRow.value || !result.value || selected.value === undefined) return
+  notice.value = ''
   actionError.value = undefined
   try {
-    const text = selectedRow.value.map(cell => cell !== null && /["\t\r\n]/.test(cell)
+    const text = kind ? await desktop.rowSql(props.table, result.value, selected.value, kind)
+      : selectedRow.value.map(cell => cell !== null && /["\t\r\n]/.test(cell)
       ? '"' + cell.replaceAll('"', '""') + '"' : cell ?? '').join('\t')
     await navigator.clipboard.writeText(text)
-    notice.value = '已复制记录'
+    notice.value = kind ? '已复制 ' + kind + ' 语句' : '已复制记录'
   } catch (cause) {
     actionError.value = failure(cause)
   }
@@ -171,8 +260,18 @@ onScopeDispose(() => { request++ })
 </script>
 
 <template>
-  <div class="table-data">
+  <div class="table-data" @keydown.ctrl.s.prevent.stop="saveEdit" @keydown.esc="draft && cancelEdit()">
+    <ActionMenu v-if="menu" v-bind="menu" :items="items" @close="menu = undefined" />
     <div class="object-actions table-page-tools">
+      <template v-if="draft">
+        <button class="icon-button" title="保存 (Ctrl+S)" aria-label="保存行内修改" :disabled="saving" @click="saveEdit">
+          <AppIcon :name="saving ? 'LoaderCircle' : 'Save'" :class="{ spinning: saving }" />
+        </button>
+        <button class="icon-button" title="取消 (Esc)" aria-label="取消行内修改" :disabled="saving" @click="cancelEdit"><AppIcon name="X" /></button>
+        <button class="button" title="将当前字段设为 NULL" :disabled="saving" @click="draft.cells[draft.column] = null">NULL</button>
+        <span class="muted">{{ saving ? '正在保存' : '第 ' + (offset + draft.row + 1) + ' 行 · ' + result?.columns[draft.column] }}</span>
+      </template>
+      <template v-else>
       <button class="icon-button" type="button" title="刷新数据 (F5)" aria-label="刷新表数据" :disabled="busy"
         @click="load(page)"><AppIcon name="RefreshCw" /></button>
       <button class="icon-button" type="button" title="查看表结构" aria-label="查看表结构"
@@ -188,12 +287,13 @@ onScopeDispose(() => { request++ })
         :title="selectedKey ? '删除选中行' : '选中具有完整主键的行后可删除'"
         :disabled="!selectedKey || !ready || deleting" @click="confirmDelete"><AppIcon name="Trash2" /></button>
       <button class="icon-button" type="button" title="复制选中行预览" aria-label="复制选中行"
-        :disabled="!selectedRow || !ready" @click="copyRow"><AppIcon name="Copy" /></button>
+        :disabled="!selectedRow || !ready" @click="copyRow()"><AppIcon name="Copy" /></button>
       <button v-if="!exporting" class="icon-button" type="button" title="导出所有匹配行到 CSV" aria-label="导出表数据 CSV"
         :disabled="!ready" @click="exportCsv"><AppIcon name="Download" /></button>
       <button v-else class="icon-button" type="button" title="取消 CSV 导出" aria-label="取消 CSV 导出" @click="cancelExport"><AppIcon name="X" /></button>
       <button v-if="filterSummary" type="button" class="button active-filter" :title="'清除筛选 · ' + filterSummary"
         :disabled="busy" @click="filter()"><span>{{ filterSummary }}</span><AppIcon name="X" :size="13" /></button>
+      </template>
       <span v-if="busy" class="muted" role="status"><AppIcon name="LoaderCircle" class="spinning" :size="14" /> 正在读取数据</span>
       <span class="spacer"></span>
       <span v-if="exporting || notice" class="muted row-count" role="status">{{ exporting ? '正在导出 CSV' : notice }}</span>
@@ -217,7 +317,7 @@ onScopeDispose(() => { request++ })
         <thead><tr>
           <th scope="col" class="data-row-number">行号</th>
           <th v-for="column in result.columns" :key="column" scope="col" :title="column" :aria-sort="sortOrder(column)">
-            <button class="table-sort grid-sort" type="button" :disabled="busy" :aria-label="'按 ' + column + ' 排序'" @click="sort(column)">
+            <button class="table-sort grid-sort" type="button" :disabled="locked" :aria-label="'按 ' + column + ' 排序'" @click="sort(column)">
               <span>{{ column }}</span>
               <AppIcon v-if="sortOrder(column)" :name="sortOrder(column) === 'descending' ? 'ArrowDown' : 'ArrowUp'" :size="13" />
             </button>
@@ -226,14 +326,21 @@ onScopeDispose(() => { request++ })
         <tbody>
           <tr v-if="top" class="data-spacer" aria-hidden="true"><td :style="{ height: top + 'px' }" :colspan="result.columns.length + 1"></td></tr>
           <tr v-for="(row, index) in shown" :key="offset + start + index"
-            :class="{ selected: selected === start + index }" @click="selected = start + index">
+            :class="{ selected: selected === start + index }" @click="!draft && (selected = start + index)" @contextmenu.prevent="openMenu($event, start + index)">
             <th scope="row" class="data-row-number">
               <button class="data-pick-row" type="button" :aria-pressed="selected === start + index"
                 :aria-label="'选中第 ' + (offset + start + index + 1) + ' 行'"
-                @click="selected = start + index" @dblclick="editRow(start + index)">{{ offset + start + index + 1 }}</button>
+                :disabled="!!draft" @dblclick="editRow(start + index)">{{ offset + start + index + 1 }}</button>
             </th>
-            <td v-for="(cell, column) in row" :key="column">
-              <span v-if="cell === null" class="muted data-null">NULL</span>
+            <td v-for="(cell, column) in row" :key="column" @dblclick="beginEdit(start + index, column)">
+              <template v-if="draft?.row === start + index && writable(start + index, column)">
+                <span class="cell-measure" aria-hidden="true">{{ cell ?? 'NULL' }}</span>
+                <textarea v-model="draft.cells[column]" :data-column="column" rows="1" spellcheck="false"
+                  :aria-label="result.columns[column]" :disabled="saving" :class="{ changed: draft.cells[column] !== cell }"
+                  :placeholder="draft.cells[column] === null ? 'NULL' : ''" @focus="draft.column = column"
+                  @contextmenu.stop @keydown.enter.exact="!$event.isComposing && ($event.preventDefault(), saveEdit())" />
+              </template>
+              <span v-else-if="cell === null" class="muted data-null">NULL</span>
               <span v-else :title="cell">{{ cell }}</span>
             </td>
           </tr>
@@ -249,17 +356,17 @@ onScopeDispose(() => { request++ })
       </span>
       <span class="spacer"></span>
       <label class="page-size">每页
-        <select :value="size" :disabled="busy" aria-label="每页行数"
+        <select :value="size" :disabled="locked" aria-label="每页行数"
           @change="load(1, Number(($event.target as HTMLSelectElement).value))">
           <option :value="100">100</option>
           <option :value="500">500</option>
           <option :value="1000">1000</option>
         </select>
       </label>
-      <button class="icon-button" type="button" aria-label="上一页" title="上一页" :disabled="busy || page <= 1"
+      <button class="icon-button" type="button" aria-label="上一页" title="上一页" :disabled="locked || page <= 1"
         @click="load(page - 1)"><AppIcon name="ArrowLeft" /></button>
       <span class="page-number" aria-live="polite">第 {{ page }} 页</span>
-      <button class="icon-button" type="button" aria-label="下一页" title="下一页" :disabled="busy || !result?.hasNext"
+      <button class="icon-button" type="button" aria-label="下一页" title="下一页" :disabled="locked || !result?.hasNext"
         @click="load(page + 1)"><AppIcon name="ArrowRight" /></button>
     </footer>
     <AppDialog v-if="filterDraft && result" title="筛选表数据" compact @dismiss="filterDraft = undefined">
@@ -294,3 +401,26 @@ onScopeDispose(() => { request++ })
     </AppDialog>
   </div>
 </template>
+
+<style scoped>
+.data-table td:has(textarea) { position: relative; }
+.cell-measure { visibility: hidden; }
+.data-table textarea {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 4px 12px;
+  resize: none;
+  border: 1px solid var(--line-deep);
+  border-radius: 0;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  white-space: pre;
+  scrollbar-width: none;
+}
+.data-table textarea.changed { background: var(--accent-soft); }
+.data-table textarea:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+</style>

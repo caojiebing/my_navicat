@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import AppIcon from './AppIcon.vue'
 
-defineProps<{ title: string; compact?: boolean; busy?: boolean }>()
+defineProps<{ title: string; compact?: boolean; wide?: boolean; busy?: boolean }>()
 const emit = defineEmits<{ dismiss: [] }>()
 const dialog = ref<HTMLDialogElement>()
 let previous: HTMLElement | null = null
@@ -19,7 +19,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog ref="dialog" class="dialog" :class="{ compact }" :aria-label="title"
+  <dialog ref="dialog" class="dialog" :class="{ compact, wide }" :aria-label="title"
     @cancel.prevent="emit('dismiss')">
     <header class="dialog-head">
       <strong>{{ title }}</strong>
