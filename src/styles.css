@@ -16,6 +16,7 @@
   --button-primary-hover: #454545;
   --accent: #226655;
   --accent-soft: #e1eee7;
+  --grid-selection: #cfe6ff;
   --hover: #eaf0ec;
   --danger: #a23132;
   --danger-bg: #fdf0ed;
@@ -42,6 +43,7 @@
   --button-primary-hover: #d4d4d4;
   --accent: #85c7ad;
   --accent-soft: #304b3d;
+  --grid-selection: #193f66;
   --hover: #2b3a31;
   --danger: #f1aaa7;
   --danger-bg: #3a2726;

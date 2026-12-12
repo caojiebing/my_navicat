@@ -82,6 +82,33 @@ it('applies filtering before pagination and saves a NULL edit with the original 
   view.unmount()
 })
 
+it.each(['td', '.data-pick-row'])('copies selected INSERTs in order from %s', async target => {
+  const table = { database: 'lab', schema: null, name: 'demo' }
+  vi.spyOn(desktop, 'tablePage').mockResolvedValue({
+    columns: ['id'], rows: [['1'], ['2'], ['3']], keyColumns: ['id'],
+    rowKeys: [['1'], ['2'], ['3']], hasNext: false, stableOrder: true, shortened: false,
+    sqlColumns: [{ name: 'id', primary: true, writable: true, binary: false, unsupported: false }],
+  })
+  vi.spyOn(desktop, 'rowSql').mockImplementation(async (_, data, i, kind) =>
+    `${kind} INTO demo VALUES (${data.rows[i][0]});`)
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const view = mount(TableData, { props: { profileId: 'lab', table, refreshKey: 0 } })
+  try {
+    await flushPromises()
+    const picks = view.findAll('.data-pick-row')
+    await picks[2].trigger('click')
+    await picks[1].trigger('click', { shiftKey: true })
+    await view.get('tbody tr:nth-child(3) ' + target).trigger('contextmenu')
+    await view.findAll('[role=menuitem]').find(b => b.text().includes('INSERT'))!.trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('INSERT INTO demo VALUES (2);\nINSERT INTO demo VALUES (3);')
+  } finally {
+    view.unmount()
+    vi.unstubAllGlobals()
+  }
+})
+
 it('copies SQL for the right-clicked row and blocks incomplete previews', async () => {
   const table = { database: 'lab', schema: null, name: 'demo' }
   const data = {
@@ -100,6 +127,11 @@ it('copies SQL for the right-clicked row and blocks incomplete previews', async 
     const item = (kind: string) => view.findAll('[role=menuitem]').find(b => b.text().includes(kind))!
     expect(item('INSERT').attributes()).toHaveProperty('disabled')
     expect(item('UPDATE').attributes()).toHaveProperty('disabled')
+    const picks = view.findAll('.data-pick-row')
+    await picks[1].trigger('click')
+    await picks[0].trigger('click', { shiftKey: true })
+    await picks[1].trigger('contextmenu')
+    expect(item('INSERT').attributes()).toHaveProperty('disabled')
     await view.get('tbody tr:nth-child(2) td').trigger('contextmenu')
     await item('UPDATE').trigger('click')
     await flushPromises()

@@ -33,7 +33,24 @@ export async function readImport(file: File, progress: Progress = () => {}): Pro
     checkSize(rows.length + 1, columns.length, chars)
     rows.push(row)
   }
-  if (excel) {
+  if (/\.json$/i.test(file.name)) {
+    const input = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer()))
+    if (!Array.isArray(input) || !input.length || !input[0] || typeof input[0] !== 'object') throw Error('请选择非空 JSON 对象数组')
+    const names = Object.keys(input[0])
+    if (names.some(n=>n!==n.trim())) throw Error('JSON 字段名首尾不能包含空格')
+    add(names)
+    for (const row of input) {
+      if (!row || typeof row!=='object' || Array.isArray(row) || Object.keys(row).length!==names.length ||
+        names.some(n=>!Object.hasOwn(row,n))) throw Error('JSON 各行字段必须一致')
+      add(names.map(n=>{
+        const v = row[n]
+        if (v===null || typeof v==='string') return v
+        if (typeof v==='boolean' || Number.isSafeInteger(v)) return String(v)
+        throw Error('JSON 仅支持标量，长整数和小数请使用字符串')
+      }))
+    }
+    progress(rows.length)
+  } else if (excel) {
     const { readSheet } = await import('read-excel-file/browser')
     const sheet = await readSheet(file, { trim: false, parseNumber: n => n })
     progress(0)
@@ -152,4 +169,16 @@ export function compareRows(a: TablePage, b: TablePage) {
     }
   }
   return result
+}
+
+export async function gridFile(data:Source,format:'xlsx'|'json') {
+  if (format==='json') {
+    if (new Set(data.columns).size!==data.columns.length || data.columns.some(n=>!n || n!==n.trim())) throw Error('JSON 字段名不能重复、为空或带首尾空格')
+    return new TextEncoder().encode(JSON.stringify(data.rows.map(row=>Object.fromEntries(data.columns.map((n,i)=>[n,row[i]])))))
+  }
+  if (data.columns.length>16384 || [data.columns,...data.rows].some(row=>row.some(c=>c && c.length>32767))) throw Error('超过 Excel 列数或单元格长度限制')
+  const {default:write} = await import('write-excel-file/browser')
+  const file = write([data.columns.map(value=>({value,type:String,fontWeight:'bold' as const})),
+    ...data.rows.map(row=>row.map(value=>value===null ? null : {value,type:String}))])
+  return new Uint8Array(await file.toArrayBuffer())
 }

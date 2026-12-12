@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
+import { useWorkspace } from '../workspace'
 import { desktop } from '../desktop'
 import { failure } from '../model'
 import { batchSize, compareRows, differences, inserts, project, readImport, readTable, type Scope, type Source } from '../data-tools'
@@ -10,7 +11,8 @@ import DataGrid from './DataGrid.vue'
 
 const props = defineProps<{ mode: string; initial?: string; database?: string }>()
 const emit = defineEmits<{ close: []; writing: [active: boolean] }>()
-const fileMode = props.mode === '导入 CSV / Excel'
+const store = useWorkspace()
+const fileMode = props.mode.startsWith('导入')
 const compare = props.mode === '表结构与数据比对'
 const from = ref<Scope>()
 const to = ref<Scope>()
@@ -23,6 +25,12 @@ const diff = shallowRef<string[][]>()
 const rowDiff = shallowRef<string[][]>()
 const showData = ref(false)
 const mapping = ref<string[]>([])
+const mappingKey = computed(()=>JSON.stringify([to.value?.id,to.value?.table,data.value?.columns]))
+async function saveMapping() {
+  store.preferences.mappings[mappingKey.value] = {columns:[...mapping.value],emptyNull:emptyNull.value}
+  await store.flushLibrary()
+  status.value = store.libraryError || '映射已保存'
+}
 const writable = ref<string[]>([])
 const emptyNull = ref(false)
 const preview = shallowRef<Source>()
@@ -86,6 +94,13 @@ async function load() {
     status.value = ''
     mapping.value = input.columns.map(n => writable.value.includes(n) ? n : '')
     data.value = input
+    emptyNull.value = false
+    const saved = store.preferences.mappings[mappingKey.value]
+    if (saved && saved.columns.length===mapping.value.length && saved.columns.every(n=>!n || writable.value.includes(n))) {
+      mapping.value = [...saved.columns]
+      emptyNull.value = saved.emptyNull
+      status.value = '已恢复映射'
+    }
   } catch (e) { status.value = ''; error.value = failure(e).message }
   finally { busy.value = paused.value = false }
 }
@@ -134,8 +149,8 @@ async function submit() {
   <AppDialog :title="mode" wide :busy="busy" @dismiss="dismiss">
     <div class="prompt-body">
       <fieldset class="scopes" :disabled="busy || !!preview">
-        <label v-if="fileMode">文件（UTF-8 CSV 或 XLSX 首个工作表）
-          <input type="file" accept=".csv,.xlsx" @change="file = ($event.target as HTMLInputElement).files?.[0]; reset()" />
+        <label v-if="fileMode">文件（UTF-8 CSV、JSON 或 XLSX 首个工作表）
+          <input type="file" accept=".csv,.xlsx,.json" @change="file = ($event.target as HTMLInputElement).files?.[0]; reset()" />
         </label>
         <ScopePicker v-else label="源" :initial="initial" :database="database" @change="from = $event; reset()" />
         <ScopePicker label="目标" :initial="initial" :database="database" @change="to = $event; reset()" />
@@ -187,7 +202,10 @@ async function submit() {
             {{ uncertain || committed ? '从第 ' + (committed + 1) + ' 行继续' : '确认新增' }}
           </button>
         </template>
-        <button v-else-if="data" class="button primary" @click="prepare">预览 {{ data.rows.length }} 行</button>
+        <template v-else-if="data">
+          <button class="button" :disabled="!mapping.some(Boolean)" @click="saveMapping"><AppIcon name="Save" />保存映射</button>
+          <button class="button primary" @click="prepare">预览 {{ data.rows.length }} 行</button>
+        </template>
         <button v-else class="button primary" :disabled="busy || !to || !(fileMode ? file : from)" @click="load">{{ compare ? '开始比对' : '读取字段' }}</button>
       </footer>
     </div>

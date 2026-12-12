@@ -76,6 +76,12 @@ function description(rules: GridFilter[]) {
 }
 const filterSummary = computed(() => description(filters.value))
 
+const insertRows = computed(() => {
+  const range = grid.value?.range
+  if (!range) return selected.value === undefined ? [] : [selected.value]
+  return Array.from({ length: range.last - range.first + 1 }, (_, i) => range.first + i)
+})
+
 const items = computed<MenuItem[]>(() => {
   if (!result.value || selected.value === undefined || !ready.value) return []
   const data = result.value
@@ -85,7 +91,8 @@ const items = computed<MenuItem[]>(() => {
   const keyed = !!selectedKey.value && columns.some(c => c.primary)
   const canWrite = (update: boolean) => {
     const indexes = columns.flatMap((c, i) => c.writable && !(update && c.primary) ? [i] : [])
-    return indexes.length > 0 && indexes.every(complete)
+    const rows = update ? [index] : insertRows.value
+    return indexes.length > 0 && rows.every(row => indexes.every(i => !data.truncated?.[row]?.includes(i)))
   }
   const col = contextColumn.value
   const quick: MenuItem[] = []
@@ -306,6 +313,17 @@ async function copyRow(kind?: 'INSERT' | 'UPDATE' | 'SELECT') {
   notice.value = ''
   actionError.value = undefined
   try {
+    if (kind === 'INSERT') {
+      const statements: string[] = []
+      const data = result.value
+      const table = props.table
+      for (const row of insertRows.value) {
+        statements.push(await desktop.rowSql(table, data, row, kind))
+      }
+      await navigator.clipboard.writeText(statements.join('\n'))
+      notice.value = `已复制 ${statements.length} 条 INSERT 语句`
+      return
+    }
     const text = kind ? await desktop.rowSql(props.table, result.value, selected.value, kind)
       : gridText([selectedRow.value])
     await navigator.clipboard.writeText(text)
@@ -332,7 +350,7 @@ async function exportCsv() {
   }
 }
 
-function preparePaste(row: number, col: number, text: string) {
+function preparePaste(row: number, col: number, text: string, columns:number[]) {
   const data = result.value
   if (!data || busy.value || saving.value || draft.value || error.value) return
   notice.value = pasteError.value = ''
@@ -340,7 +358,7 @@ function preparePaste(row: number, col: number, text: string) {
   try {
     const batch = new Map<number,(string|null)[]>()
     const cells = parseGrid(text)
-    if (row + cells.length > data.rows.length || col + cells[0].length > data.columns.length) {
+    if (row + cells.length > data.rows.length || cells[0].length > columns.length || columns[0] !== col) {
       throw new Error('粘贴范围超出当前页的已有行或字段')
     }
     const edits: RowEdit[] = []
@@ -351,7 +369,7 @@ function preparePaste(row: number, col: number, text: string) {
       const key = data.rowKeys?.[r]
       if (!key?.length) throw new Error('第 ' + number + ' 行缺少完整主键')
       const changes = values.flatMap((value, j) => {
-        const c = col + j
+        const c = columns[j]
         const column = data.columns[c]
         if (!writable(r, c) || data.keyColumns?.includes(column)) {
           throw new Error('第 ' + number + ' 行的 ' + column + ' 是主键、只读或已截断，无法粘贴')

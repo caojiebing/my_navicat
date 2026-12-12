@@ -65,3 +65,26 @@ it('resumes only uncommitted rows after explicit verification of a lost response
   expect(view.text()).toContain('已新增 1002 行')
   view.unmount()
 })
+
+it('restores mapping and empty string settings only for a matching target', async()=>{
+  setActivePinia(createPinia())
+  vi.spyOn(desktop,'tablePage').mockImplementation(async (_id,_table,n)=>page(n))
+  async function load(name:string) {
+    const view = mount(DataTransfer,{props:{mode:'跨库传输'},global:{stubs:{ScopePicker:true,DataGrid:true}}})
+    view.findAllComponents({name:'ScopePicker'}).forEach((picker,i)=>picker.vm.$emit('change',
+      {id:'dev',table:{database:'lab',schema:null,name:i?name:'source'}}))
+    await flushPromises()
+    await view.get('button.primary').trigger('click')
+    await flushPromises()
+    return view
+  }
+  const first=await load('dest')
+  await first.get('input[type=checkbox]').setValue(true)
+  await first.findAll('button').find(b=>b.text()==='保存映射')!.trigger('click')
+  first.unmount()
+  for (const name of ['dest','other']) {
+    const view=await load(name)
+    expect((view.get('input[type=checkbox]').element as HTMLInputElement).checked).toBe(name==='dest')
+    view.unmount()
+  }
+})

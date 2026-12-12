@@ -144,13 +144,17 @@ mod file_tests {
     }
 }
 
+pub fn save_data(destination: &Path, bytes: &[u8]) -> Result<()> {
+    let mut writer = output_file(destination, FileMode::New)?;
+    writer.write_all(bytes).map_err(file_error)?;
+    finish_file(writer, destination, FileMode::New)
+}
+
 pub fn save_script(destination: &Path, sql: &str) -> Result<()> {
     if sql.len() > crate::query::MAX_SCRIPT_BYTES {
         return Err(invalid("SQL 文件上限为 8 MiB"));
     }
-    let mut writer = output_file(destination, FileMode::New)?;
-    writer.write_all(sql.as_bytes()).map_err(file_error)?;
-    finish_file(writer, destination, FileMode::New)
+    save_data(destination, sql.as_bytes())
 }
 
 pub fn copy_result_csv(destination: &Path, source: &mut std::fs::File) -> Result<()> {

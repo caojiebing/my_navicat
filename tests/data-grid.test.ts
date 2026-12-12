@@ -45,3 +45,24 @@ it('selects all loaded rows beyond the virtual viewport', async () => {
   expect(writeText).toHaveBeenCalledWith(gridText(rows))
   view.unmount()
 })
+
+it('pins multiple columns and skips hidden columns for navigation, copying and pasting',async()=>{
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator',{clipboard:{writeText}})
+  const view=mount(DataGrid,{props:{data:{columns:['a','b','c'],rows:[['1','2','3']]},label:'demo',editable:true}})
+  async function action(i:number,label:string) {
+    await view.findAll('thead th')[i].trigger('contextmenu')
+    await view.findAll('[role=menuitem]').find(b=>b.text().includes(label))!.trigger('click')
+  }
+  await action(1,'固定此列')
+  await action(3,'固定此列')
+  await action(2,'隐藏此列')
+  expect(view.findAll('td.fixed')).toHaveLength(2)
+  await view.get('td').trigger('mousedown',{button:0})
+  await view.trigger('keydown',{key:'ArrowRight',shiftKey:true})
+  await view.trigger('keydown',{key:'c',ctrlKey:true})
+  expect(writeText).toHaveBeenCalledWith('1\t3')
+  await view.trigger('paste',{clipboardData:{getData:()=> 'x\ty'}})
+  expect(view.emitted('paste')![0][3]).toEqual([0,2])
+  view.unmount()
+})

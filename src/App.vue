@@ -61,6 +61,8 @@ const favoriteError = ref<Failure>()
 const dataRefresh = ref(0)
 const queryFind = ref(0)
 const prefs = store.preferences
+const ProfileFiles = defineAsyncComponent(()=>import('./components/ProfileFiles.vue'))
+const profileFiles = ref(false)
 const editPrefs = ref(false)
 const grouping = ref('')
 const groupName = ref('')
@@ -541,6 +543,7 @@ function changeTheme(theme: Theme) {
 function menuItems(label: string): MenuItem[] {
   switch (label) {
     case '文件': return [...listConnections(), divider,
+      {label:'连接配置导入导出',icon:'Settings2',action:()=>{profileFiles.value=true}},
       { label: '打开 SQL 文件…', icon: 'Upload', disabled: importing.value, action: () => run(importSql) },
       { label: '关闭当前标签页', shortcut: 'Ctrl W', disabled: !store.active, action: closeActive }]
     case '编辑': return [
@@ -562,7 +565,7 @@ function menuItems(label: string): MenuItem[] {
       { label: '备份与恢复', icon: 'HardDrive', action: () => { backupTools.value = true } },
       ...['跨库对象搜索', '图形化查询', ...databaseTools, '过程与函数', '用户与角色'].map(label => ({ label, disabled: !onlineProfiles.value.length, action: () => { objectTool.value = label } })),
       divider,
-      ...['导入 CSV / Excel', '表结构与数据比对', '跨库传输'].map(label => ({ label, disabled: !onlineProfiles.value.length, action: () => { transfer.value = label } })),
+      ...['导入 CSV / Excel / JSON', '表结构与数据比对', '跨库传输'].map(label => ({ label, disabled: !onlineProfiles.value.length, action: () => { transfer.value = label } })),
       divider,
       { label: '刷新当前对象', icon: 'RefreshCw', shortcut: 'F5', disabled: !canRefresh.value, action: () => refresh() },
       { label: '新建查询', icon: 'Terminal', shortcut: 'Ctrl N', action: () => newQuery() },
@@ -868,6 +871,7 @@ onBeforeUnmount(() => {
         </footer>
       </div>
     </AppDialog>
+    <ProfileFiles v-if="profileFiles" @close="profileFiles=false" />
     <AppDialog v-if="grouping" title="标签分组" @dismiss="grouping=''">
       <form class="prompt-body" @submit.prevent="applyGroup">
         <label>分组<input v-model="groupName" list="tab-groups" autofocus maxlength="40" placeholder="留空取消分组" /></label>

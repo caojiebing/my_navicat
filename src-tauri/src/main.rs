@@ -603,6 +603,35 @@ async fn export_query_csv(
 }
 
 #[tauri::command]
+async fn save_data_file(window: WebviewWindow, request: tauri::ipc::Request<'_>) -> Result<bool> {
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err(dataset::invalid("无效文件内容"));
+    };
+    if data.len() > 64 * 1024 * 1024 {
+        return Err(dataset::invalid("导出文件超过 64 MiB"));
+    }
+    let (name, kind) = if data.starts_with(b"PK\x03\x04") {
+        ("DataPilot.xlsx", "xlsx")
+    } else {
+        ("DataPilot.json", "json")
+    };
+    let bytes = data.clone();
+    let Some(path) = pick_save_file(&window, "导出文件", name, kind, kind).await? else {
+        return Ok(false);
+    };
+    if !path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case(kind))
+    {
+        return Err(dataset::invalid("文件扩展名与导出格式不符"));
+    }
+    tokio::task::spawn_blocking(move || export::save_data(&path, &bytes))
+        .await
+        .map_err(export::file_error)??;
+    Ok(true)
+}
+
+#[tauri::command]
 fn take_query_copy(window: WebviewWindow, state: State<Workspace>) -> Result<serde_json::Value> {
     lock(&state.copies)
         .remove(window.label())
@@ -763,6 +792,7 @@ fn main() {
             load_table_ddl,
             export_table_csv,
             export_query_csv,
+            save_data_file,
             take_query_copy,
             open_query_window,
             save_diagram,
