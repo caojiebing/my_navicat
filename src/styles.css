@@ -242,6 +242,9 @@ button.tree-arrow:hover { background: var(--hover); }
 .index-table th:nth-child(2) { width: 124px; }
 .index-table th:nth-child(3) { width: 72px; }
 .index-fields { min-width: 0; max-height: 170px; overflow: auto; margin: 9px 0; border: 1px solid var(--line); }
+.copy-table-list { max-height: 6em; overflow: auto; }
+.prompt-body .copy-option { flex-direction: row; align-items: center; gap: 8px; min-height: 30px; }
+.prompt-body .copy-option input { width: auto; height: auto; accent-color: var(--accent); }
 .prompt-body .index-fields label, .prompt-body .index-unique { flex-direction: row; align-items: center; }
 .index-fields label { padding: 3px 0; overflow-wrap: anywhere; }
 .prompt-body :is(.index-fields, .index-unique) input { width: auto; height: auto; accent-color: var(--accent); }

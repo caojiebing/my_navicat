@@ -62,6 +62,8 @@ function size(bytes?: string | null) {
   return (value / 1024 ** unit).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][unit]
 }
 const selected = ref('')
+const selection = ref<string[]>([])
+let anchor = ''
 const grid = ref<HTMLElement>()
 const scroll = ref(0)
 const rowHeight = 31
@@ -91,16 +93,44 @@ const canCreateTable = computed(() => !!node.value?.database && !!profile.value
 watch(() => node.value?.id, () => {
   search.value = ''
   selected.value = ''
+  selection.value = []
+  anchor = ''
   sortKey.value = 'name'
   ascending.value = true
+})
+watch(search, () => {
+  selected.value = ''
+  selection.value = []
+  anchor = ''
 })
 watch([search, sortKey, ascending, () => children.value.length], () => {
   if (grid.value) grid.value.scrollTop = 0
   scroll.value = 0
 })
 
-function pick(child: CatalogNode) {
+function choose(child: CatalogNode, event: MouseEvent) {
   selected.value = child.id
+  if (tables.value && event.shiftKey) {
+    const ids = children.value.map(item => item.id)
+    const from = ids.indexOf(anchor), to = ids.indexOf(child.id)
+    if (from >= 0) {
+      selection.value = ids.slice(Math.min(from, to), Math.max(from, to) + 1)
+      return
+    }
+  }
+  anchor = child.id
+  if (tables.value && (event.ctrlKey || event.metaKey)) {
+    selection.value = selection.value.includes(child.id)
+      ? selection.value.filter(id => id !== child.id) : [...selection.value, child.id]
+  } else selection.value = [child.id]
+}
+
+function drag(event: DragEvent, child: CatalogNode) {
+  const ids = new Set(selection.value)
+  store.dragTables(event, child, children.value.filter(item => ids.has(item.id)))
+}
+
+function pick(child: CatalogNode) {
   if (child.level !== 'object') emit('activate', child)
 }
 
@@ -203,8 +233,11 @@ function objectMenu(event: KeyboardEvent, child: CatalogNode) {
             </tr></thead>
             <tbody>
               <tr v-if="topGap" aria-hidden="true"><td :style="{ height: topGap + 'px' }" :colspan="tables ? columns.length : 2"></td></tr>
-              <tr v-for="(child, index) in shown" :key="child.id" :aria-rowindex="start + index + 2" :class="{ selected: (tables && inspector ? inspected?.id : selected) === child.id }"
-                @click="selected = child.id" @dblclick="emit('activate', child)" @contextmenu.prevent="selected = child.id; emit('context', child, $event.clientX, $event.clientY)">
+              <tr v-for="(child, index) in shown" :key="child.id" :aria-rowindex="start + index + 2"
+                :class="{ selected: selection.includes(child.id) || (!selected && tables && inspector && inspected?.id === child.id) }"
+                :aria-selected="selection.includes(child.id)" :draggable="store.draggableTable(child)"
+                @dragstart="drag($event, child)" @dragend="store.draggedTables = []"
+                @click="choose(child, $event)" @dblclick="emit('activate', child)" @contextmenu.prevent="selection = [child.id]; selected = child.id; emit('context', child, $event.clientX, $event.clientY)">
                 <td><button class="table-name" type="button" @click="pick(child)" @keydown.enter.stop.prevent="emit('activate', child)"
                   @keydown.shift.f10="objectMenu($event, child)" @keydown.contextmenu="objectMenu($event, child)">
                   <AppIcon :name="child.kind ? objectIcons[child.kind] : 'Folder'" :size="15" />{{ child.label }}

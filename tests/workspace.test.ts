@@ -180,6 +180,18 @@ it('bounds successful timing samples by scope and respects paused and cleared hi
   expect(store.queryHistory).toEqual([])
 })
 
+it('reorders complete profile groups and searches by host', async()=>{
+  const store=useWorkspace()
+  const profiles=['a','b','a'].map((group,i)=>({...profile,id:String(i),group,host:'host'+i}))
+  vi.mocked(desktop.load).mockResolvedValue({profiles,settings:{theme:'light',sidebarWidth:240},portable:false,onlineIds:[]})
+  const reorder=vi.spyOn(desktop,'reorder').mockResolvedValue([profiles[1],profiles[0],profiles[2]])
+  await store.initialize()
+  await store.moveGroup('a','b')
+  expect(reorder).toHaveBeenCalledWith(['1','0','2'],'0','a')
+  store.filter='host2'
+  expect(store.tree.filter(t=>t.node.level==='connection').map(t=>t.node.profileId)).toEqual(['2'])
+})
+
 it('restores split direction, ratio, editor settings, groups and task mapping',async()=>{
   const store=useWorkspace()
   await store.initialize()

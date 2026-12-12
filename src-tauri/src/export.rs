@@ -389,9 +389,9 @@ JOIN sys.schemas rs ON rs.schema_id = rt.schema_id
 WHERE s.name = @P1 AND t.name = @P2 ORDER BY f.name";
 
 #[derive(Default)]
-struct Deferred {
-    local: Vec<String>,
-    foreign: Vec<String>,
+pub(crate) struct Deferred {
+    pub local: Vec<String>,
+    pub foreign: Vec<String>,
 }
 
 fn literal(value: &str) -> String {
@@ -538,8 +538,9 @@ async fn postgres_definition(
     Ok(())
 }
 
-async fn sql_server_definition(
+pub(crate) async fn sql_server_definition(
     driver: &mut Driver,
+    target: &Relation,
     table: &Relation,
     columns: &[Column],
     writer: &mut (impl Write + Send),
@@ -559,7 +560,7 @@ async fn sql_server_definition(
             table.name
         )));
     }
-    let name = table.qualified(Engine::SqlServer);
+    let name = target.qualified(Engine::SqlServer);
     write_table(writer, "", &name, columns)?;
     for row in driver.text_rows(SQL_SERVER_INDEXES, &params).await? {
         let index = ident(Engine::SqlServer, required(&row, 0)?);
@@ -613,7 +614,14 @@ async fn sql_server_definition(
         let constraint = ident(Engine::SqlServer, required(&row, 0)?);
         let references = format!(
             "{}.{}",
-            ident(Engine::SqlServer, required(&row, 1)?),
+            ident(
+                Engine::SqlServer,
+                if required(&row, 1)? == schema {
+                    target.schema.as_deref().unwrap_or(schema)
+                } else {
+                    required(&row, 1)?
+                }
+            ),
             ident(Engine::SqlServer, required(&row, 2)?)
         );
         let disabled = required(&row, 8)? == "1";
@@ -735,8 +743,9 @@ async fn stream_data(
     Ok(rows)
 }
 
-async fn mysql_definition(
+pub(crate) async fn mysql_definition(
     driver: &mut Driver,
+    target: &Relation,
     table: &Relation,
     writer: &mut impl Write,
 ) -> Result<()> {
@@ -757,7 +766,7 @@ async fn mysql_definition(
         .ok_or_else(|| database_error(format!("无法识别 MySQL 表 {} 的建表语句", table.name)))?;
     line(
         writer,
-        &format!("CREATE TABLE {} {body};", table.qualified(engine)),
+        &format!("CREATE TABLE {} {body};", target.qualified(engine)),
     )
 }
 
@@ -769,7 +778,7 @@ pub async fn table_ddl(driver: &mut Driver, engine: Engine, table: &Relation) ->
             driver
                 .execute_fixed("SET SESSION sql_quote_show_create = 1")
                 .await?;
-            mysql_definition(driver, table, &mut output).await?;
+            mysql_definition(driver, table, table, &mut output).await?;
         }
         Engine::Postgres | Engine::SqlServer => {
             if engine == Engine::Postgres {
@@ -792,7 +801,8 @@ pub async fn table_ddl(driver: &mut Driver, engine: Engine, table: &Relation) ->
                 )
                 .await?;
             } else {
-                sql_server_definition(driver, table, &columns, &mut output, &mut deferred).await?;
+                sql_server_definition(driver, table, table, &columns, &mut output, &mut deferred)
+                    .await?;
             }
         }
     }
@@ -901,7 +911,7 @@ pub async fn write_sql(
             }
         }
         match engine {
-            Engine::Mysql => mysql_definition(driver, table, &mut writer).await?,
+            Engine::Mysql => mysql_definition(driver, table, table, &mut writer).await?,
             Engine::Postgres => {
                 postgres_definition(
                     driver,
@@ -914,7 +924,8 @@ pub async fn write_sql(
                 .await?
             }
             Engine::SqlServer => {
-                sql_server_definition(driver, table, &columns, &mut writer, &mut deferred).await?
+                sql_server_definition(driver, table, table, &columns, &mut writer, &mut deferred)
+                    .await?
             }
         }
         let table_rows = stream_data(driver, engine, table, &columns, &mut writer, |table_rows| {

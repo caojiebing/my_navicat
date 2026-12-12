@@ -10,10 +10,12 @@ const emit = defineEmits<{
   activate: [node: CatalogNode]
   context: [node: CatalogNode, x: number, y: number]
   failure: [error: unknown]
+  copyTables: [tables: CatalogNode[], target: CatalogNode]
 }>()
 const store = useWorkspace()
 const search = ref<HTMLInputElement>()
 const treeElement = ref<HTMLElement>()
+const groupDrag = ref<string>()
 const dragging = ref('')
 const dropTarget = ref('')
 const tabStop = computed(() => store.currentNode?.id || store.tree[0]?.node.id)
@@ -102,6 +104,18 @@ function key(event: KeyboardEvent, row: TreeRow) {
 }
 
 function drag(event: DragEvent, node: CatalogNode) {
+  if (store.draggableTable(node)) {
+    const ids = new Set(store.selected)
+    const selection = store.tree.map(row => row.node).filter(item => ids.has(item.id))
+    store.dragTables(event, node, selection)
+    return
+  }
+  if (node.level==='group' && event.dataTransfer) {
+    groupDrag.value = node.group ?? ''
+    dragging.value = node.id
+    event.dataTransfer.setData('application/x-datapilot-group',node.id)
+    return
+  }
   if (node.level !== 'connection' || !node.profileId || !event.dataTransfer) return
   dragging.value = node.profileId
   event.dataTransfer.effectAllowed = 'move'
@@ -109,6 +123,14 @@ function drag(event: DragEvent, node: CatalogNode) {
 }
 
 function dragOver(event: DragEvent, node: CatalogNode) {
+  if (store.draggedTables.length) {
+    if (!store.canDropTables(node)) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+    dropTarget.value = node.id
+    return
+  }
+  if (groupDrag.value!==undefined && node.level!=='group') return
   if (!dragging.value || dragging.value === node.profileId || !['connection', 'group'].includes(node.level)) return
   event.preventDefault()
   if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
@@ -116,16 +138,28 @@ function dragOver(event: DragEvent, node: CatalogNode) {
 }
 
 function endDrag() {
+  store.draggedTables = []
+  groupDrag.value = undefined
   dragging.value = ''
   dropTarget.value = ''
 }
 
 async function drop(event: DragEvent, node: CatalogNode) {
+  if (store.draggedTables.length) {
+    event.preventDefault()
+    if (store.canDropTables(node)) emit('copyTables', store.draggedTables, node)
+    endDrag()
+    return
+  }
   if (!dragging.value) return
   event.preventDefault()
-  const id = dragging.value
+  const id = dragging.value, group = groupDrag.value
   endDrag()
-  try { await store.moveProfile(id, node) } catch (error) { emit('failure', error) }
+  try {
+    if (group!==undefined) {
+      if (node.level==='group') await store.moveGroup(group,node.group ?? '')
+    } else await store.moveProfile(id,node)
+  } catch (error) { emit('failure', error) }
 }
 </script>
 
@@ -139,7 +173,7 @@ async function drop(event: DragEvent, node: CatalogNode) {
     </div>
     <label class="tree-search">
       <AppIcon name="Search" />
-      <input ref="search" v-model="store.filter" type="search" placeholder="搜索对象" title="搜索连接、已加载对象及表备注 (Ctrl+Shift+F)" aria-label="筛选资源" />
+      <input ref="search" v-model="store.filter" type="search" placeholder="搜索对象" title="搜索连接、主机、用户、数据库、已加载对象及表备注 (Ctrl+Shift+F)" aria-label="筛选资源" />
       <kbd v-if="!store.filter">Ctrl ⇧ F</kbd>
     </label>
     <div v-if="store.started && !store.tree.length" class="explorer-empty">
@@ -154,7 +188,7 @@ async function drop(event: DragEvent, node: CatalogNode) {
           :tabindex="tabStop === row.node.id ? 0 : -1"
           :class="[{ selected: store.selected.includes(row.node.id), 'drop-target': dropTarget === row.node.id }, row.node.level]"
           :style="{ '--depth': row.depth - 1 }"
-          :draggable="row.node.level === 'connection'"
+          :draggable="store.draggableTable(row.node) || ['connection','group'].includes(row.node.level)"
           @keydown="key($event, row)" @click="click($event, row)" @dblclick="emit('activate', row.node)"
           @contextmenu.prevent="menu($event, row.node)" @dragstart="drag($event, row.node)" @dragend="endDrag"
           @dragover="dragOver($event, row.node)" @dragleave="dropTarget = ''" @drop="drop($event, row.node)">

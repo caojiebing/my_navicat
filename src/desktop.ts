@@ -57,6 +57,10 @@ export const desktop = {
     call<void>('save_table_rows', { id, table, edits }),
   saveRow: (id: string, table: Relation, edit: RowEdit) =>
     call<void>('save_table_row', { id, table, edit }),
+  copyTables: (id: string, targetId: string, requestId: string, request: {
+    database: string; schema: string | null; targetDatabase: string; targetSchema: string | null
+    tables: string[]; withData: boolean
+  }) => call<number>('copy_tables', { id, targetId, requestId, request }),
   tableDdl: (id: string, table: Relation) => call<string>('load_table_ddl', { id, table }),
   exportTableCsv: (id: string, requestId: string, table: Relation, options: GridOptions) =>
     call<ExportResult | null>('export_table_csv', { id, requestId, table, options }),

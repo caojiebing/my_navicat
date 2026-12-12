@@ -363,6 +363,38 @@ impl Session {
         }
     }
 
+    pub async fn copy_tables(
+        &self,
+        target: &Session,
+        request: crate::table_copy::Request,
+        cancel: &CancellationToken,
+    ) -> Result<u64> {
+        request.validate(self.engine(), target.engine(), std::ptr::eq(self, target))?;
+        let work = async {
+            let mut source = self.copy_driver(&request.database).await?;
+            let mut destination = target.copy_driver(&request.target_database).await?;
+            request
+                .run(self.engine(), &mut source, &mut destination)
+                .await
+        };
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(AppError::disconnected()),
+            _ = target.cancel.cancelled() => Err(AppError::disconnected()),
+            _ = cancel.cancelled() => Err(AppError::cancelled()),
+            result = work => result.map_err(|error| error.redact(&self.password).redact(&target.password)),
+        }
+    }
+
+    async fn copy_driver(&self, database: &str) -> Result<Driver> {
+        limited(
+            &self.cancel,
+            self.config.timeout_seconds,
+            Driver::connect(&self.config, database, &self.password),
+        )
+        .await
+    }
+
     pub async fn table_ddl(&self, table: &Relation) -> Result<String> {
         table.validate(self.config.engine)?;
         limited(&self.cancel, self.config.timeout_seconds, async {

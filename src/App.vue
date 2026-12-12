@@ -43,6 +43,44 @@ const explorerVisible = computed(() => showExplorer.value && !focusMode.value)
 const resizeWidth = ref<number>()
 const menu = ref<{ id: string; items: MenuItem[]; x: number; y: number }>()
 const connectionForm = ref<{ engine: Engine; profile?: Profile }>()
+const tableCopy = ref<{ tables: CatalogNode[]; target: CatalogNode }>()
+const copying = ref('')
+const copyError = ref('')
+const withData = ref(false)
+
+function prepareCopy(tables: CatalogNode[], target: CatalogNode) {
+  copyError.value = ''
+  withData.value = false
+  tableCopy.value = { tables, target: { ...target, schema: target.schema ?? tables[0].schema } }
+}
+
+function copyPath(node: CatalogNode) {
+  return [store.profileIndex.get(node.profileId!)?.name, node.database, node.schema].filter(Boolean).join(' / ')
+}
+
+async function copyTables() {
+  if (!tableCopy.value || copying.value || copyError.value) return
+  const { tables, target } = tableCopy.value
+  const source = tables[0]
+  copying.value = crypto.randomUUID()
+  notice.value = ''
+  exportPath.value = ''
+  try {
+    const rows = await desktop.copyTables(source.profileId!, target.profileId!, copying.value, {
+      database: source.database!, schema: source.schema ?? null, targetDatabase: target.database!,
+      targetSchema: target.schema ?? null, tables: tables.map(item => item.label), withData: withData.value,
+    })
+    notice.value = `已复制 ${tables.length} 张表${withData.value ? '，' + rows.toLocaleString() + ' 行' : ''}`
+    tableCopy.value = undefined
+  } catch (cause) {
+    const error = failure(cause)
+    copyError.value = error.kind === 'cancelled' ? '已取消复制' : error.message
+  } finally {
+    copying.value = ''
+    await revealTables(target.profileId!, target.database!, target.schema ?? null)
+  }
+}
+
 const tableForm = ref<{ node: CatalogNode; engine: Engine; profileId: string; database: string }>()
 const prompt = ref<{ type: 'password' | 'remove' | 'about'; profile?: Profile }>()
 const password = ref('')
@@ -420,9 +458,13 @@ async function tableCreated(name: string, schema: string | null) {
   exportPath.value = ''
   notice.value = `已创建表 ${name}`
   if (!form) return
-  const profile = store.profileIndex.get(form.profileId)
+  await revealTables(form.profileId, form.database, schema)
+}
+
+async function revealTables(profileId: string, name: string, schema: string | null) {
+  const profile = store.profileIndex.get(profileId)
   if (!profile) return
-  const database = store.children(store.connection(profile)).find(node => node.database === form.database)
+  const database = store.children(store.connection(profile)).find(node => node.database === name)
   if (!database) return
   await store.setExpanded(database, true)
   const container = schema ? store.children(database).find(item => item.level === 'schema' && item.schema === schema) : database
@@ -692,9 +734,9 @@ onMounted(() => {
   if (desktop.available()) {
     try {
       void getCurrentWindow().onCloseRequested(async event => {
-        if (writingImport.value || runningBackup.value) {
+        if (copying.value || writingImport.value || runningBackup.value) {
           event.preventDefault()
-          alert.value = { kind: 'validation', message: '请等待导入完成或停止正在运行的备份后退出。' }
+          alert.value = { kind: 'validation', message: '请等待复制、导入或备份完成后退出。' }
           return
         }
         await store.flushLibrary()
@@ -756,7 +798,7 @@ onBeforeUnmount(() => {
     <div ref="workspaceRoot" class="desktop-main" :class="{ 'without-explorer': !explorerVisible }"
       :style="{ '--sidebar-width': sidebarWidth + 'px' }">
       <template v-if="explorerVisible">
-        <ExplorerTree ref="explorer" @create="atButton($event, 'tree-create', listConnections())"
+        <ExplorerTree ref="explorer" @copy-tables="prepareCopy" @create="atButton($event, 'tree-create', listConnections())"
           @activate="activate" @context="nodeContext" @failure="report" />
         <div class="splitter" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整资源管理器宽度"
           :aria-valuenow="sidebarWidth" :aria-valuemin="196" :aria-valuemax="460"
@@ -829,6 +871,32 @@ onBeforeUnmount(() => {
     <ActionMenu v-if="menu" :key="menu.id" :x="menu.x" :y="menu.y" :items="menu.items" @close="menu = undefined" />
     <ConnectionDialog v-if="connectionForm" :engine="connectionForm.engine" :profile="connectionForm.profile"
       :groups="groupNames" @close="connectionForm = undefined" />
+    <AppDialog v-if="tableCopy" :title="`复制 ${tableCopy.tables.length} 张表`" compact :busy="!!copying"
+      @dismiss="!copying && (tableCopy = undefined)">
+      <form class="prompt-body" @submit.prevent="copyTables">
+        <p class="muted">{{ copyPath(tableCopy.tables[0]) }} → <strong>{{ copyPath(tableCopy.target) }}</strong></p>
+        <p class="copy-table-list">{{ tableCopy.tables.map(item => item.label).join('、') }}</p>
+        <template v-if="copying">
+          <p role="status">{{ withData ? '正在复制表结构和数据…' : '正在复制表结构…' }}</p>
+          <progress class="export-progress" aria-label="复制进度" />
+        </template>
+        <p v-else-if="copyError" class="error-text" role="alert">{{ copyError }}</p>
+        <template v-else>
+          <label class="copy-option"><input v-model="withData" type="radio" name="copy-mode" :value="false">仅复制表结构</label>
+          <label class="copy-option"><input v-model="withData" type="radio" name="copy-mode" :value="true">复制表结构和数据</label>
+        </template>
+        <p v-if="!tableCopy.target.schema" class="muted">MySQL 中断后可能保留已建表及非事务表数据。</p>
+        <footer class="dialog-actions">
+          <span class="spacer"></span>
+          <button v-if="copying" class="button" type="button" @click="desktop.cancel(copying).catch(report)">取消复制</button>
+          <button v-else-if="copyError" class="button primary" type="button" @click="tableCopy = undefined">关闭</button>
+          <template v-else>
+            <button class="button" type="button" @click="tableCopy = undefined">取消</button>
+            <button class="button primary" type="submit">开始复制</button>
+          </template>
+        </footer>
+      </form>
+    </AppDialog>
     <CreateTableDialog v-if="tableForm" :engine="tableForm.engine" :profile-id="tableForm.profileId" :database="tableForm.database"
       :initial-schema="tableForm.node.schema" @close="tableForm = undefined" @created="tableCreated" />
     <ExportDatabaseDialog v-if="exportDialog" :backup="exportDialog === 'backup'" :profiles="onlineProfiles"

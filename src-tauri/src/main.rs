@@ -15,6 +15,7 @@ mod row_edit;
 mod row_sql;
 mod session;
 mod store;
+mod table_copy;
 mod tunnel;
 mod visual;
 
@@ -199,6 +200,20 @@ async fn save_table_row(
     edit: row_edit::RowEdit,
 ) -> Result<()> {
     state.sessions.ready(id)?.save_row(&table, &edit).await
+}
+
+#[tauri::command]
+async fn copy_tables(
+    state: State<'_, Workspace>,
+    id: Uuid,
+    target_id: Uuid,
+    request_id: Uuid,
+    request: table_copy::Request,
+) -> Result<u64> {
+    let task = state.tasks.start(request_id)?;
+    let source = state.sessions.ready(id)?;
+    let target = state.sessions.ready(target_id)?;
+    source.copy_tables(&target, request, &task.cancel).await
 }
 
 #[tauri::command]
@@ -674,7 +689,6 @@ async fn open_query_window(
     Ok(())
 }
 
-
 #[tauri::command]
 async fn save_diagram(window: WebviewWindow, svg: String) -> Result<bool> {
     if svg.len() > query::MAX_SCRIPT_BYTES || !svg.starts_with("<svg ") {
@@ -790,6 +804,7 @@ fn main() {
             save_table_rows,
             row_sql::copy_row_sql,
             load_table_ddl,
+            copy_tables,
             export_table_csv,
             export_query_csv,
             save_data_file,

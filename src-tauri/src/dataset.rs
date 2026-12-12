@@ -72,6 +72,16 @@ impl Driver {
         parameters: &[&str],
         mut visit: impl FnMut(TextRow) -> Result<()> + Send,
     ) -> Result<()> {
+        self.visit_async(query, parameters, |row| std::future::ready(visit(row)))
+            .await
+    }
+
+    pub async fn visit_async<F: std::future::Future<Output = Result<()>> + Send>(
+        &mut self,
+        query: &str,
+        parameters: &[&str],
+        mut visit: impl FnMut(TextRow) -> F + Send,
+    ) -> Result<()> {
         match self {
             Self::Mysql(connection) => {
                 let mut statement = sqlx::query(query);
@@ -83,7 +93,7 @@ impl Driver {
                     let values = (0..row.len())
                         .map(|index| row.try_get_unchecked(index).map_err(sqlx_error))
                         .collect::<Result<_>>()?;
-                    visit(values)?;
+                    visit(values).await?;
                 }
             }
             Self::Postgres(connection) => {
@@ -96,7 +106,7 @@ impl Driver {
                     let values = (0..row.len())
                         .map(|index| row.try_get(index).map_err(sqlx_error))
                         .collect::<Result<_>>()?;
-                    visit(values)?;
+                    visit(values).await?;
                 }
             }
             Self::SqlServer(connection) => {
@@ -117,7 +127,7 @@ impl Driver {
                                 .map_err(tds_error)
                         })
                         .collect::<Result<_>>()?;
-                    visit(values)?;
+                    visit(values).await?;
                 }
             }
         }
@@ -464,7 +474,7 @@ pub async fn write_batch(
         .await
 }
 
-async fn execute_change(
+pub(crate) async fn execute_change(
     driver: &mut Driver,
     query: &str,
     parameters: &[Option<&str>],

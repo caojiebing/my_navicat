@@ -25,6 +25,36 @@ export const useWorkspace = defineStore('workspace', () => {
   const requests = reactive<Record<string, string>>({})
   const expanded = reactive(new Set<string>())
   const selected = ref<string[]>([])
+  const draggedTables = ref<CatalogNode[]>([])
+
+  function draggableTable(node: CatalogNode) {
+    const id = node.profileId || ''
+    const engine = profileIndex.value.get(id)?.engine
+    return node.level === 'object' && node.kind === 'table' && states[id] === 'online'
+      && (engine === 'mysql' || engine === 'sqlServer')
+  }
+
+  function dragTables(event: DragEvent, node: CatalogNode, selection: CatalogNode[]) {
+    if (!event.dataTransfer || !draggableTable(node)) return
+    const list = selection.some(item => item.id === node.id) ? selection : [node]
+    if (list.some(item => !draggableTable(item) || item.parentId !== node.parentId)) {
+      event.preventDefault()
+      return
+    }
+    draggedTables.value = list
+    event.dataTransfer.effectAllowed = 'copy'
+    event.dataTransfer.setData('application/x-datapilot-tables', node.id)
+  }
+
+  function canDropTables(node: CatalogNode) {
+    const source = draggedTables.value[0]
+    const id = node.profileId || ''
+    return !!source && draggableTable(source) && !!node.database && states[id] === 'online'
+      && (node.level === 'database' || node.level === 'schema' || node.level === 'category' && node.kind === 'table')
+      && (source.profileId !== id || source.database !== node.database)
+      && profileIndex.value.get(source.profileId!)?.engine === profileIndex.value.get(id)?.engine
+  }
+
   const focused = ref('')
   const filter = ref('')
   const tabs = ref<WorkspaceTab[]>([])
@@ -184,7 +214,8 @@ export const useWorkspace = defineStore('workspace', () => {
     const query = filter.value.trim().toLocaleLowerCase()
     const result: TreeRow[] = []
     function append(node: CatalogNode, depth: number, showBranch: boolean) {
-      const matches = showBranch || node.label.toLocaleLowerCase().includes(query)
+      const profile = node.level==='connection' ? profileIndex.value.get(node.profileId!) : undefined
+      const matches = !!profile && [profile.host,profile.user,profile.database].some(s=>s?.toLocaleLowerCase().includes(query)) || showBranch || node.label.toLocaleLowerCase().includes(query)
         || !!node.info?.comment?.toLocaleLowerCase().includes(query)
       const open = query ? true : isExpanded(node)
       const position = result.length
@@ -397,6 +428,16 @@ export const useWorkspace = defineStore('workspace', () => {
     }
   }
 
+  async function moveGroup(group:string,before:string) {
+    const groups = [...new Set(profiles.value.map(p=>p.group))]
+    if (group===before || !groups.includes(group) || !groups.includes(before)) return
+    const target = groups.indexOf(before)
+    groups.splice(groups.indexOf(group),1)
+    groups.splice(target,0,group)
+    const order = groups.flatMap(g=>profiles.value.filter(p=>p.group===g).map(p=>p.id))
+    profiles.value = await desktop.reorder(order,profiles.value[0].id,profiles.value[0].group)
+  }
+
   async function moveProfile(id: string, target: CatalogNode) {
     if (target.profileId === id || (target.level !== 'connection' && target.level !== 'group')) return
     const order = profiles.value.map(profile => profile.id).filter(profileId => profileId !== id)
@@ -523,9 +564,10 @@ export const useWorkspace = defineStore('workspace', () => {
   return {
     preferences, diagrams, queryHistory, rememberQuery, recordDuration, savedQueries, recordHistory, libraryError, flushLibrary,
     profiles, settings, portable, started, startupError, states, connectionErrors, pending, catalogErrors, infoErrors,
+    draggedTables, draggableTable, dragTables, canDropTables,
     requests, selected, focused, filter, tree, tabs, closed, active, split, activeTab, currentNode,
     profileIndex, onlineCount, initialize, connection, categories, children, select, load, refresh, setExpanded,
-    isExpanded, findNode, open, disconnect, saveProfile, copyProfile, removeProfile, moveProfile,
+    isExpanded, findNode, open, disconnect, saveProfile, copyProfile, removeProfile, moveProfile, moveGroup,
     openTab, openQuery, openStructure, closeTabs, closing, confirmClose, reopen, togglePin, closeUnpinned, moveTab, applySettings,
   }
 })
