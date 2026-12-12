@@ -2,7 +2,7 @@
 
 用户是日常维护本地或远端数据库的开发人员和管理员。首要任务是新增连接、确认当前数据来源、定位对象。中文标签采用常见数据库术语。
 
-连接树、数据库节点、连接菜单、工作区入口及连接弹窗共用数据库品牌图标。素材取自 [Oracle MySQL Workbench](https://github.com/mysql/mysql-shell-plugins/blob/master/gui/frontend/src/assets/images/admin/mysql-logo.svg)、[Microsoft SQL Server 2025](https://commons.wikimedia.org/wiki/File:Microsoft_SQL_Server_2025_icon.svg) 和 [PostgreSQL 社区](https://wiki.postgresql.org/wiki/Logo)，随应用本地打包。
+连接树、数据库节点、连接菜单、工作区入口及连接弹窗共用数据库品牌图标。素材取自 [Oracle MySQL Workbench](https://github.com/mysql/mysql-shell-plugins/blob/master/gui/frontend/src/assets/images/admin/mysql-logo.svg)、项目提供的 SQL Server 图标（microsoft-sql-server-1.svg） 和 [PostgreSQL 社区](https://wiki.postgresql.org/wiki/Logo)，随应用本地打包。
 
 - 使用原生 Windows 标题栏。菜单和工具栏保持横向紧凑，左侧资源管理器与多标签工作区之间使用可调整分隔条。
 - SQL 编辑器与查询结果之间提供可拖动分隔条，可用鼠标上下拖动或聚焦后按上下方向键调整结果面板高度。
