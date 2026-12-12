@@ -43,11 +43,11 @@
     "shortDescription": "DataPilot 数据库工作区",
     "windows": {
       "webviewInstallMode": {
-        "type": "offlineInstaller",
+        "type": "downloadBootstrapper",
         "silent": true
       },
       "nsis": {
-        "compression": "zlib",
+        "compression": "lzma",
         "installMode": "currentUser",
         "languages": [
           "SimpChinese",

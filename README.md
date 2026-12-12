@@ -8,8 +8,9 @@ DataPilot 是一款**免费、开源**的数据库桌面客户端，支持 MySQL
 
 | 平台 | 下载 | 使用说明 |
 | --- | --- | --- |
-| Windows x64 安装版（推荐） | [下载 EXE · 287.5 MiB](https://github.com/caojiebing/my_navicat/releases/download/v0.15.0/DataPilot_0.15.0_x64-setup.exe) | 内置 WebView2 离线运行时 |
+| Windows x64 轻量安装版（推荐） | [下载 EXE · 4.39 MiB](https://github.com/caojiebing/my_navicat/releases/download/v0.15.0/DataPilot_0.15.0_x64-online-setup.exe) | 仅在缺少 WebView2 时联网下载安装 |
 | Windows x64 便携版 | [下载 ZIP · 5.95 MiB](https://github.com/caojiebing/my_navicat/releases/download/v0.15.0/DataPilot_0.15.0_x64-portable.zip) | 解压即用，需已安装 WebView2 |
+| Windows x64 离线安装版 | [下载 EXE · 287.5 MiB](https://github.com/caojiebing/my_navicat/releases/download/v0.15.0/DataPilot_0.15.0_x64-setup.exe) | 内置 WebView2，适合内网或离线电脑 |
 | iOS（iPhone / iPad） | 暂未发布 | 当前没有可安装的 iOS 版本 |
 
 以上链接直接下载 GitHub Releases 中的 **v0.15.0**。Windows 程序尚未进行代码签名，可在[版本发布页](https://github.com/caojiebing/my_navicat/releases/tag/v0.15.0)核对 SHA-256 校验值。
@@ -79,7 +80,7 @@ npm run desktop:build
 ./scripts/package-portable.ps1
 ```
 
-标准构建会将安装包放在 `src-tauri/target/release/bundle/nsis/`。便携打包脚本默认写入 `artifacts/`。
+标准构建生成轻量安装版，输出到 `src-tauri/target/release/bundle/nsis/`。便携打包脚本默认写入 `artifacts/`。
 
 - [项目进度](docs/ROADMAP.md)
 - [工程架构](docs/ARCHITECTURE.md)
