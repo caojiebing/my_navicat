@@ -13,6 +13,15 @@ const store = useWorkspace()
 const saved = props.mode === 'saved'
 const filter = ref('')
 const group = ref('')
+const rename = ref<string>()
+async function renameGroup() {
+  const next = rename.value?.trim()
+  if (!group.value || !next || groups.value.includes(next)) return
+  for (const item of store.savedQueries) if (item.group===group.value) item.group=next
+  group.value=next
+  rename.value=undefined
+  await store.flushLibrary()
+}
 const editing = ref<SavedQuery>()
 const removing = ref<QueryHistoryItem | 'all'>()
 const groups = computed(() => [...new Set(store.savedQueries.map(q => q.group).filter(Boolean))].sort())
@@ -69,7 +78,14 @@ function remove() {
   <QueryDesigner v-if="designer" :initial="designer.profileId" :database="designer.database" :start-id="designer.id" @close="emit('close')" />
   <AppDialog v-else :title="saved ? '已保存查询' : '查询历史'" wide @dismiss="emit('close')">
     <div class="prompt-body">
-      <form v-if="editing" @submit.prevent="save">
+      <form v-if="rename!==undefined" @submit.prevent="renameGroup">
+        <label>分组名称<input v-model="rename" maxlength="80" required autofocus /></label>
+        <footer class="dialog-actions"><span class="spacer"></span>
+          <button class="button" type="button" @click="rename=undefined">取消</button>
+          <button class="button primary" :disabled="!rename.trim() || groups.includes(rename.trim())">重命名分组</button>
+        </footer>
+      </form>
+      <form v-else-if="editing" @submit.prevent="save">
         <div class="form-grid">
           <label>名称<input v-model.trim="editing.name" autofocus required maxlength="120" /></label>
           <label>分组<input v-model.trim="editing.group" list="query-groups" maxlength="80" /></label>
@@ -93,8 +109,9 @@ function remove() {
           <input v-model="filter" autofocus type="search" aria-label="搜索查询" placeholder="搜索名称、SQL、连接或数据库" />
           <template v-if="saved">
             <select v-model="group" aria-label="查询分组"><option value="">全部分组</option>
-              <option v-for="name in groups" :key="name">{{ name }}</option>
+              <option v-for="name in groups" :key="name" :value="name">{{ name }} ({{ store.savedQueries.filter(q=>q.group===name).length }})</option>
             </select>
+            <button v-if="group" class="icon-button" title="重命名分组" aria-label="重命名分组" @click="rename=group"><AppIcon name="Pencil" /></button>
             <button v-if="selection?.trim()" class="button" @click="edit(undefined,true)">保存选中片段</button>
             <button class="button primary" :disabled="!state.sql.trim()" @click="edit()">保存当前查询</button>
           </template>

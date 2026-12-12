@@ -179,3 +179,29 @@ it('bounds successful timing samples by scope and respects paused and cleared hi
   store.recordDuration(id,1)
   expect(store.queryHistory).toEqual([])
 })
+
+it('restores split direction, ratio, editor settings, groups and task mapping',async()=>{
+  const store=useWorkspace()
+  await store.initialize()
+  for (const sql of ['SELECT 1','SELECT 2']) store.openQuery({profileId:'pg',database:'db',sql})
+  store.tabs[1].group='报表'
+  store.split=store.tabs[1].node.id
+  Object.assign(store.preferences,{vertical:true,ratio:65,shortcut:'F8',indent:4,mappings:{x:{columns:['a'],emptyNull:true}}})
+  await store.flushLibrary()
+  vi.mocked(desktop.loadLibrary).mockResolvedValue(vi.mocked(desktop.saveLibrary).mock.calls[0][0])
+  setActivePinia(createPinia())
+  const restored=useWorkspace()
+  await restored.initialize()
+  expect(restored.preferences).toEqual(store.preferences)
+  expect(restored.tabs[1].group).toBe('报表')
+  expect(restored.split).toBe(restored.tabs[1].node.id)
+})
+
+it('keeps query copies separate from the main library',async()=>{
+  const store=useWorkspace()
+  await store.initialize(true)
+  store.openQuery({profileId:'pg',database:'db',sql:'SELECT 2'})
+  await store.flushLibrary()
+  expect(desktop.loadLibrary).not.toHaveBeenCalled()
+  expect(desktop.saveLibrary).not.toHaveBeenCalled()
+})

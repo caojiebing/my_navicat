@@ -263,7 +263,11 @@ button.tree-arrow:hover { background: var(--hover); }
 .query-panes { display: flex; flex: 1; min-height: 0; overflow: auto; }
 .query-panes.dual .query-workspace { min-width: 405px; border-top: 2px solid var(--line); }
 .query-panes.dual .focused-query { border-top-color: var(--accent); }
-.query-panes.dual .right-query { order: 1; border-left: 1px solid var(--line-deep); }
+.query-panes.stacked { flex-direction:column; }
+.query-panes .pane-bar { flex:0 0 6px; order:1; }
+.query-panes.stacked .pane-bar { cursor:row-resize; }
+.query-panes.stacked .query-workspace { min-height:250px; }
+.query-panes.dual .right-query { order: 2; border-left: 1px solid var(--line-deep); }
 .query-workspace { overflow: hidden; container-type: inline-size; min-width: 0; }
 .query-tools { overflow-x: auto; }
 .query-tools label { display: flex; align-items: center; flex: none; gap: 5px; }

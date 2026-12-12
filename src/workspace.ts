@@ -34,10 +34,14 @@ export const useWorkspace = defineStore('workspace', () => {
   const savedQueries = ref<SavedQuery[]>([])
   const recordHistory = ref(true)
   const libraryError = ref('')
+  const preferences = ref({
+    vertical:false, ratio:50, indent:2, keywordCase:'upper' as 'upper'|'lower'|'preserve',
+    shortcut:'Ctrl+Enter', mappings:{} as Record<string,{columns:string[]; emptyNull:boolean}>,
+  })
   const split = ref('')
   const active = ref('')
   const layout = computed(() => tabs.value.filter(t => t.query?.sql.trim()).map(t => ({
-    pinned: !!t.pinned, split: t.node.id === split.value, active: t.node.id === active.value,
+    group:t.group, pinned: !!t.pinned, split: t.node.id === split.value, active: t.node.id === active.value,
   })))
   watch(() => tabs.value.map(t => t.node.id), ids => {
     if (!ids.includes(split.value)) split.value = ''
@@ -59,7 +63,7 @@ export const useWorkspace = defineStore('workspace', () => {
       const version = revision
       try {
         await desktop.saveLibrary(JSON.stringify({
-          version: 1, diagrams: diagrams.value, backups: tasks.value.map(({ id, database, time, last }) => ({ id, database, time, last })), layout: layout.value, drafts: drafts.value, history: queryHistory.value,
+          version: 1, preferences:preferences.value, diagrams: diagrams.value, backups: tasks.value.map(({ id, database, time, last }) => ({ id, database, time, last })), layout: layout.value, drafts: drafts.value, history: queryHistory.value,
           saved: savedQueries.value, record: recordHistory.value,
         }))
         written = version
@@ -70,7 +74,7 @@ export const useWorkspace = defineStore('workspace', () => {
     })
     return writing
   }
-  watch([drafts, diagrams, tasks, layout, queryHistory, savedQueries, recordHistory], () => {
+  watch([drafts, preferences, diagrams, tasks, layout, queryHistory, savedQueries, recordHistory], () => {
     if (!libraryReady) return
     revision++
     clearTimeout(timer)
@@ -90,6 +94,7 @@ export const useWorkspace = defineStore('workspace', () => {
         if (Array.isArray(data.backups)) tasks.value = data.backups.filter((t: unknown) =>
           t && typeof t === 'object' && 'id' in t && typeof t.id === 'string' &&
           'database' in t && typeof t.database === 'string' && 'time' in t && typeof t.time === 'string')
+        if (data.preferences) Object.assign(preferences.value,data.preferences)
         if (data.diagrams && typeof data.diagrams === 'object') diagrams.value = data.diagrams
         queryHistory.value = data.history
         savedQueries.value = data.saved
@@ -98,6 +103,7 @@ export const useWorkspace = defineStore('workspace', () => {
         for (const [i,item] of data.drafts.entries()) {
           openQuery(item)
           const state = data.layout?.[i]
+          if (typeof state?.group==='string') tabs.value[tabs.value.length-1].group = state.group
           if (state?.pinned) tabs.value[tabs.value.length - 1].pinned = true
           if (state?.split) split.value = active.value
           if (state?.active) selected = active.value
@@ -113,7 +119,7 @@ export const useWorkspace = defineStore('workspace', () => {
   const profileIndex = computed(() => new Map(profiles.value.map(profile => [profile.id, profile])))
   const onlineCount = computed(() => profiles.value.filter(profile => states[profile.id] === 'online').length)
 
-  async function initialize() {
+  async function initialize(detached=false) {
     if (started.value) return
     if (desktop.available()) {
       try {
@@ -122,7 +128,7 @@ export const useWorkspace = defineStore('workspace', () => {
         settings.value = data.settings
         portable.value = data.portable
         for (const id of data.onlineIds ?? []) states[id] = 'online'
-        await restoreLibrary()
+        if (!detached) await restoreLibrary()
       } catch (error) {
         startupError.value = failure(error)
       }
@@ -515,7 +521,7 @@ export const useWorkspace = defineStore('workspace', () => {
   }
 
   return {
-    diagrams, queryHistory, rememberQuery, recordDuration, savedQueries, recordHistory, libraryError, flushLibrary,
+    preferences, diagrams, queryHistory, rememberQuery, recordDuration, savedQueries, recordHistory, libraryError, flushLibrary,
     profiles, settings, portable, started, startupError, states, connectionErrors, pending, catalogErrors, infoErrors,
     requests, selected, focused, filter, tree, tabs, closed, active, split, activeTab, currentNode,
     profileIndex, onlineCount, initialize, connection, categories, children, select, load, refresh, setExpanded,

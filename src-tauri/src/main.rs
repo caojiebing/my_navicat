@@ -32,6 +32,7 @@ use store::{password, Store};
 
 struct Workspace {
     folder: PathBuf,
+    copies: Mutex<std::collections::HashMap<String, serde_json::Value>>,
     csv: Mutex<std::collections::HashMap<Uuid, std::sync::Arc<Mutex<std::fs::File>>>>,
     store: Mutex<Store>,
     sessions: Sessions,
@@ -602,6 +603,50 @@ async fn export_query_csv(
 }
 
 #[tauri::command]
+fn take_query_copy(window: WebviewWindow, state: State<Workspace>) -> Result<serde_json::Value> {
+    lock(&state.copies)
+        .remove(window.label())
+        .ok_or_else(|| dataset::invalid("查询副本已失效，请从主窗口重新打开"))
+}
+
+#[tauri::command]
+async fn open_query_window(
+    app: tauri::AppHandle,
+    source: WebviewWindow,
+    query: serde_json::Value,
+) -> Result<()> {
+    if source.label() != "main" {
+        return Err(dataset::invalid("请从主窗口打开查询"));
+    }
+    let label = format!("query-{}", Uuid::new_v4());
+    let payload = serde_json::to_string(&query).map_err(export::file_error)?;
+    if payload.len() > query::MAX_SCRIPT_BYTES {
+        return Err(dataset::invalid("查询副本超过 8 MiB"));
+    }
+    let state = app.state::<Workspace>();
+    lock(&state.copies).insert(label.clone(), query);
+    let created =
+        tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+            .title("DataPilot · 独立查询")
+            .inner_size(960., 680.)
+            .min_inner_size(660., 420.)
+            .build();
+    match created {
+        Err(e) => {
+            lock(&state.copies).remove(&label);
+            return Err(export::file_error(e));
+        }
+        Ok(window) => window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                lock(&app.state::<Workspace>().copies).remove(&label);
+            }
+        }),
+    }
+    Ok(())
+}
+
+
+#[tauri::command]
 async fn save_diagram(window: WebviewWindow, svg: String) -> Result<bool> {
     if svg.len() > query::MAX_SCRIPT_BYTES || !svg.starts_with("<svg ") {
         return Err(dataset::invalid("关系图无效或超过 8 MiB"));
@@ -676,6 +721,7 @@ fn main() {
                 .map_err(|error| std::io::Error::other(error.message))?;
             app.manage(Workspace {
                 folder,
+                copies: Mutex::default(),
                 csv: Mutex::default(),
                 store: Mutex::new(store),
                 sessions: Sessions::default(),
@@ -717,6 +763,8 @@ fn main() {
             load_table_ddl,
             export_table_csv,
             export_query_csv,
+            take_query_copy,
+            open_query_window,
             save_diagram,
             save_sql_file,
             open_sql_file,

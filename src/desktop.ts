@@ -68,6 +68,9 @@ export const desktop = {
     call<QueryResult>('run_query', { id, requestId, database, sql, plan: true }),
   exportQueryCsv: (columns: string[], rows: Array<Array<string | null>>) =>
     call<boolean>('export_query_csv', { columns, rows }),
+  takeCopy: () => call<import('./model').QueryTabState>('take_query_copy'),
+  queryWindow: (query: import('./model').QueryTabState, preferences:{indent:number;shortcut:string;keywordCase:string}) =>
+    call<void>('open_query_window',{query:{...query,preferences}}),
   saveDiagram: (svg: string) => call<boolean>('save_diagram', { svg }),
   saveSql: (sql: string) => call<boolean>('save_sql_file', { sql }),
   openSql: () => call<string | null>('open_sql_file'),

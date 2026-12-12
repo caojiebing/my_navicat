@@ -60,6 +60,27 @@ const savingFavorites = ref(false)
 const favoriteError = ref<Failure>()
 const dataRefresh = ref(0)
 const queryFind = ref(0)
+const prefs = store.preferences
+const editPrefs = ref(false)
+const grouping = ref('')
+const groupName = ref('')
+const tabGroups = computed(()=>[...new Set(store.tabs.map(t=>t.group).filter(Boolean))])
+function applyGroup() {
+  const tab = store.tabs.find(t=>t.node.id===grouping.value)
+  if (tab) tab.group = groupName.value.trim()
+  store.tabs.sort((a,b)=>Number(!!b.pinned)-Number(!!a.pinned) || (a.group||'').localeCompare(b.group||''))
+  grouping.value = ''
+}
+function ratio(n:number) {
+  prefs.ratio = Math.min(75,Math.max(25,Math.round(n)))
+}
+function resizePanes(e:PointerEvent) {
+  const bar = e.currentTarget as HTMLElement
+  const rect = bar.parentElement!.getBoundingClientRect()
+  bar.setPointerCapture(e.pointerId)
+  bar.onpointermove = p=>ratio(100*(prefs.vertical ? (p.clientY-rect.y)/rect.height : (p.clientX-rect.x)/rect.width))
+  bar.onlostpointercapture = ()=>{ bar.onpointermove=null }
+}
 const movingTab = ref('')
 const current = computed(() => store.currentNode)
 const currentProfile = computed(() => store.profileIndex.get(current.value?.profileId || ''))
@@ -488,9 +509,19 @@ function closeActive() {
 function tabContext(id: string, event: MouseEvent) {
   const index = store.tabs.findIndex(tab => tab.node.id === id)
   menu.value = { id, x: event.clientX, y: event.clientY, items: [
-    ...(store.tabs[index]?.query ? [{ label: store.split === id ? '取消分屏' : '在右侧分屏', icon: 'PanelRight',
-      disabled: store.split !== id && store.tabs.filter(t => t.query).length < 2,
-      action: () => { store.split = store.split === id ? '' : id; if (!activeQuery.value) store.active = id } }] : []),
+    ...(store.tabs[index]?.query ? [
+      { label:'在独立窗口打开副本',icon:'Monitor',action:()=>run(()=>desktop.queryWindow(store.tabs[index].query!,{indent:prefs.indent,shortcut:prefs.shortcut,keywordCase:prefs.keywordCase})) },
+      { label:'标签分组',icon:'Folder',action:()=>{ grouping.value=id; groupName.value=store.tabs[index].group || '' } },
+      ...[false,true].map(vertical=>({
+        label:store.split===id && prefs.vertical===vertical ? '取消分屏' : vertical ? '在下方分屏':'在右侧分屏',icon:'PanelRight',
+        disabled:store.tabs.filter(t=>t.query).length<2,
+        action:()=>{
+          store.split = store.split===id && prefs.vertical===vertical ? '' : id
+          prefs.vertical = vertical
+          if (!activeQuery.value) store.active=id
+        }
+      }))
+    ] : []),
     { label: store.tabs[index]?.pinned ? '取消固定' : '固定标签页', icon: 'Pin', action: () => store.togglePin(id) },
     { label: '关闭标签页', icon: 'X', shortcut: 'Ctrl W', action: () => store.closeTabs(tab => tab.node.id === id) },
     { label: '关闭其他标签页', disabled: !store.tabs.some(tab => !tab.pinned && tab.node.id !== id), action: () => store.closeTabs(tab => !tab.pinned && tab.node.id !== id) },
@@ -513,6 +544,7 @@ function menuItems(label: string): MenuItem[] {
       { label: '打开 SQL 文件…', icon: 'Upload', disabled: importing.value, action: () => run(importSql) },
       { label: '关闭当前标签页', shortcut: 'Ctrl W', disabled: !store.active, action: closeActive }]
     case '编辑': return [
+      {label:'SQL 编辑器设置',icon:'Settings2',action:()=>{editPrefs.value=true}},
       { label: '查找', icon: 'Search', shortcut: 'Ctrl F', action: search },
       { label: '复制对象名称', icon: 'Copy', disabled: !current.value, action: () => { if (current.value) copy(current.value.label) } },
     ]
@@ -737,7 +769,7 @@ onBeforeUnmount(() => {
             @dragend="movingTab = ''" @dragover="movingTab && $event.preventDefault()"
             @drop.prevent="store.moveTab(movingTab, tab.node.id); movingTab = ''" @contextmenu.prevent="tabContext(tab.node.id, $event)">
             <button type="button" role="tab" :aria-selected="store.active === tab.node.id" :title="[store.profileIndex.get(tab.node.profileId || tab.query?.profileId || '')?.name, tab.node.database || tab.query?.database, tab.node.schema, tab.title].filter(Boolean).join(' / ')"
-              @click="store.active = tab.node.id"><AppIcon :name="tab.query ? 'Terminal' : tab.structure ? 'Columns3' : 'Folder'" :size="15" /><span>{{ tab.title }}</span><span v-if="tab.pendingEdits" aria-label="未提交" title="未提交">●</span></button>
+              @click="store.active = tab.node.id"><AppIcon :name="tab.query ? 'Terminal' : tab.structure ? 'Columns3' : 'Folder'" :size="15" /><span>{{ tab.group ? tab.group+' · ' : '' }}{{ tab.title }}</span><span v-if="tab.pendingEdits" aria-label="未提交" title="未提交">●</span></button>
             <button v-if="tab.pinned" type="button" class="icon-button close-tab" title="取消固定" aria-label="取消固定" @click="store.togglePin(tab.node.id)"><AppIcon name="Pin" :size="13" /></button>
             <button v-else class="icon-button close-tab" type="button" :aria-label="'关闭 ' + tab.title" title="关闭标签页"
               @click="store.closeTabs(item => item.node.id === tab.node.id)"><AppIcon name="X" :size="13" /></button>
@@ -751,9 +783,13 @@ onBeforeUnmount(() => {
             v-show="tab.node.id === store.active" :table-tab="tab" :data-refresh="dataRefresh"
             @activate="activate" @structure="store.openStructure" />
         </template>
-        <div v-show="activeQuery" class="query-panes" :class="{ dual }">
+        <div v-show="activeQuery" class="query-panes" :class="{ dual, stacked:dual && prefs.vertical }">
+          <div v-if="dual" class="pane-bar splitter" role="separator" tabindex="0" aria-label="调整分屏比例"
+            :aria-orientation="prefs.vertical?'horizontal':'vertical'" :aria-valuenow="prefs.ratio" aria-valuemin="25" aria-valuemax="75"
+            @pointerdown="resizePanes" @dblclick="ratio(50)" @keydown.left.up.prevent="ratio(prefs.ratio-5)" @keydown.right.down.prevent="ratio(prefs.ratio+5)"></div>
           <QueryWorkspace v-for="tab in store.tabs.filter(t => t.query)" :key="tab.node.id"
             v-show="store.active === tab.node.id || (dual && [store.split, otherQuery].includes(tab.node.id))"
+            :style="dual && tab.node.id===otherQuery ? {flex:'0 0 calc('+prefs.ratio+'% - 3px)'} : {}"
             :class="{ 'right-query': store.split === tab.node.id, 'focused-query': store.active === tab.node.id }"
             @focusin="store.active = tab.node.id" @pointerdown="store.active = tab.node.id"
             :state="tab.query!" :active="store.active === tab.node.id" :theme="activeTheme" :find-key="queryFind"
@@ -830,6 +866,23 @@ onBeforeUnmount(() => {
           <button v-if="exporting" class="button" type="button" :disabled="cancellingExport" @click="cancelExport">取消导出</button>
           <button v-else class="button primary" type="button" @click="closeExportProgress">关闭</button>
         </footer>
+      </div>
+    </AppDialog>
+    <AppDialog v-if="grouping" title="标签分组" @dismiss="grouping=''">
+      <form class="prompt-body" @submit.prevent="applyGroup">
+        <label>分组<input v-model="groupName" list="tab-groups" autofocus maxlength="40" placeholder="留空取消分组" /></label>
+        <datalist id="tab-groups"><option v-for="g in tabGroups" :key="g" :value="g" /></datalist>
+        <footer class="dialog-actions"><span class="spacer"></span><button class="button primary">确定</button></footer>
+      </form>
+    </AppDialog>
+    <AppDialog v-if="editPrefs" title="SQL 编辑器设置" @dismiss="editPrefs=false">
+      <div class="prompt-body">
+        <div class="form-grid">
+          <label>关键字<select v-model="prefs.keywordCase"><option value="upper">大写</option><option value="lower">小写</option><option value="preserve">保留原样</option></select></label>
+          <label>缩进<select v-model="prefs.indent"><option v-for="n in [2,4,8]" :key="n" :value="n">{{ n }} 个空格</option></select></label>
+          <label>执行当前 / 全部<select v-model="prefs.shortcut"><option value="Ctrl+Enter">Ctrl+Enter / Ctrl+Shift+Enter</option><option value="F8">F8 / Shift+F8</option></select></label>
+        </div>
+        <footer class="dialog-actions"><span class="spacer"></span><button class="button primary" @click="editPrefs=false">完成</button></footer>
       </div>
     </AppDialog>
     <AppDialog v-if="showFavorites" title="表收藏" @dismiss="showFavorites = false">

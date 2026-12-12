@@ -12,9 +12,17 @@ import QueryLibrary from './QueryLibrary.vue'
 import AppDialog from './AppDialog.vue'
 import { currentStatement, errorLocation, parameterQuery } from '../query-range'
 
-const props = defineProps<{ state: QueryTabState; active: boolean; theme: 'light' | 'dark'; findKey?: number }>()
-const emit = defineEmits<{ connect: [profile: Profile]; history: [query: QueryTabState] }>()
+const props = defineProps<{ detached?:boolean; state: QueryTabState; active: boolean; theme: 'light' | 'dark'; findKey?: number }>()
+const emit = defineEmits<{ saved:[sql:string]; connect: [profile: Profile]; history: [query: QueryTabState] }>()
 const store = useWorkspace()
+function executionKey(event:KeyboardEvent) {
+  const useF8 = store.preferences.shortcut==='F8'
+  const matches = useF8 ? event.key==='F8' && !event.ctrlKey : event.key==='Enter' && event.ctrlKey
+  if (!matches || event.isComposing || event.altKey || document.querySelector('dialog[open]')) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (!event.repeat) void execute(event.shiftKey ? 'all':'current')
+}
 const host = ref<HTMLElement>()
 const editorBox = ref<HTMLElement>()
 const resultsBox = ref<HTMLElement>()
@@ -34,7 +42,7 @@ const selectedText = ref('')
 const showTabs = ref(false)
 const tabFilter = ref('')
 const matches = computed(() => store.tabs.filter(t => t.query &&
-  [t.title,t.query.database,t.query.sql].some(s => s.toLowerCase().includes(tabFilter.value.trim().toLowerCase()))))
+  [t.title,t.group || '',t.query.database,t.query.sql].some(s => s.toLowerCase().includes(tabFilter.value.trim().toLowerCase()))))
 const parameters = ref<{ names:string[]; values:string[]; run:(v:string[])=>void }>()
 function insertSnippet(text:string) {
   showHistory.value = false
@@ -131,7 +139,7 @@ function changeProfile(event: Event) {
 }
 
 function requestConnection() {
-  if (profile.value && !online.value && !connecting.value) emit('connect', profile.value)
+  if (!props.detached && profile.value && !online.value && !connecting.value) emit('connect', profile.value)
 }
 
 async function loadDatabases() {
@@ -196,9 +204,7 @@ onMounted(async () => {
       const range = instance?.getSelection()
       selectedText.value = range && model ? model.getValueInRange(range) : ''
     })
-    instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => void execute())
-    instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Enter, () => void execute('all'))
-    instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyF, () => { showTabs.value = true })
+    if (!props.detached) instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyF, () => { showTabs.value = true })
     instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => void saveSql())
     instance.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => void beautify())
     editorReady.value = true
@@ -238,7 +244,7 @@ async function beautify() {
   try {
     const { format } = await import('sql-formatter')
     if (!alive || text !== props.state.sql) return
-    const formatted = format(text, { language: dialects[profile.value?.engine ?? 'sqlServer'], keywordCase: 'upper' })
+    const formatted = format(text, { language: dialects[profile.value?.engine ?? 'sqlServer'], keywordCase: store.preferences.keywordCase, tabWidth:store.preferences.indent })
     if (instance && model) {
       instance.pushUndoStop()
       instance.executeEdits('format-sql', [{ range: model.getFullModelRange(), text: formatted }])
@@ -346,7 +352,11 @@ async function saveFile(write: () => Promise<boolean>, message: string) {
 
 function saveSql() {
   const sql = props.state.sql
-  if (sql.trim()) void saveFile(() => desktop.saveSql(sql), '已保存 SQL 文件')
+  if (sql.trim()) void saveFile(async () => {
+    const ok = await desktop.saveSql(sql)
+    if (ok) emit('saved',sql)
+    return ok
+  }, '已保存 SQL 文件')
 }
 
 function exportResult(full = false) {
@@ -402,15 +412,15 @@ function stepResults(delta: number) {
 </script>
 
 <template>
-  <main class="work-content query-workspace" aria-label="SQL 查询">
+  <main @keydown.capture="executionKey" class="work-content query-workspace" aria-label="SQL 查询">
     <div class="object-actions query-tools">
       <label>连接
-        <select :value="state.profileId" :disabled="!!running" aria-label="查询连接" @change="changeProfile">
+        <select :value="state.profileId" :disabled="detached || !!running" aria-label="查询连接" @change="changeProfile">
           <option value="">选择连接</option>
           <option v-for="item in store.profiles" :key="item.id" :value="item.id">{{ item.name }}</option>
         </select>
       </label>
-      <button v-if="profile && !online" class="icon-button" type="button" :title="connecting ? '正在连接' : '打开连接'"
+      <button v-if="!detached && profile && !online" class="icon-button" type="button" :title="connecting ? '正在连接' : '打开连接'"
         aria-label="打开查询连接" :disabled="connecting" @click="requestConnection">
         <AppIcon :name="connecting ? 'LoaderCircle' : 'Plug'" :class="{ spinning: connecting }" />
       </button>
@@ -426,9 +436,12 @@ function stepResults(delta: number) {
       <span class="spacer"></span>
       <button class="icon-button" type="button" title="SQL 联想 (Ctrl+Space)" aria-label="SQL 联想"
         :disabled="!editorReady" @click="showSuggestions"><AppIcon name="Lightbulb" /></button>
+      <span v-if="detached" class="muted">{{ online ? '查询副本' : '请在主窗口连接' }}</span>
+      <template v-else>
       <button class="icon-button" type="button" title="搜索查询标签 (Ctrl+Shift+F)" aria-label="搜索查询标签" @click="showTabs=true"><AppIcon name="Search" /></button>
       <button class="icon-button" type="button" title="查询历史" aria-label="查询历史" @click="library('history')"><AppIcon name="Clock3" /></button>
       <button class="icon-button" type="button" title="已保存查询" aria-label="已保存查询" @click="library('saved')"><AppIcon name="FolderOpen" /></button>
+      </template>
       <button class="icon-button" type="button" title="另存为 SQL 文件 (Ctrl+S)" aria-label="另存为 SQL 文件"
         :disabled="fileAction || !state.sql.trim()" @click="saveSql"><AppIcon name="Save" /></button>
       <button class="button" type="button" title="美化 SQL (Shift+Alt+F)" :disabled="!state.sql.trim()" @click="beautify">
@@ -439,8 +452,8 @@ function stepResults(delta: number) {
       </button>
       <template v-else>
         <button type="button" class="icon-button" title="查看估算执行计划" aria-label="查看执行计划" :disabled="!canRun" @click="execute('plan')"><AppIcon name="ListTree" /></button>
-        <button class="button" type="button" :disabled="!canRun" title="执行全部 (Ctrl+Shift+Enter)" @click="execute('all')">执行全部</button>
-        <button class="button primary" type="button" :disabled="!canRun" title="执行选中或当前语句 (Ctrl+Enter)" @click="execute()">
+        <button class="button" type="button" :disabled="!canRun" :title="store.preferences.shortcut==='F8' ? '执行全部 (Shift+F8)' : '执行全部 (Ctrl+Shift+Enter)'" @click="execute('all')">执行全部</button>
+        <button class="button primary" type="button" :disabled="!canRun" :title="'执行选中或当前语句 ('+store.preferences.shortcut+')'" @click="execute()">
           <AppIcon name="Play" />{{ selectedText ? '执行选中' : '执行当前' }}
         </button>
       </template>
@@ -452,7 +465,7 @@ function stepResults(delta: number) {
       <div ref="host" class="monaco-host" :class="{ 'editor-fallback': editorError }"></div>
       <textarea ref="fallback" v-if="editorError" v-model="state.sql" class="sql-fallback" aria-label="SQL 编辑器" spellcheck="false"
         @select="fallbackSelection" @keyup="fallbackSelection" @click="fallbackSelection"
-        @keydown.ctrl.enter.prevent="execute($event.shiftKey ? 'all' : 'current')" @keydown.ctrl.s.prevent="saveSql"></textarea>
+        @keydown.ctrl.s.prevent="saveSql"></textarea>
       <span v-else-if="!editorReady" class="query-loading muted" role="status">正在加载编辑器</span>
     </div>
     <div v-if="formattedError" class="inline-error" role="alert">{{ formattedError }}</div>

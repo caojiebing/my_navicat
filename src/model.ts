@@ -223,6 +223,7 @@ export interface TreeRow {
 }
 
 export interface WorkspaceTab {
+  group?:string
   batchMode?: boolean
   pendingEdits?: boolean
   savingEdits?: boolean
