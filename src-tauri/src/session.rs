@@ -338,6 +338,39 @@ impl Session {
         .map_err(|error| error.redact(&self.password))
     }
 
+    pub async fn restore(
+        &self,
+        path: &Path,
+        database: &str,
+        create: bool,
+        cancel: &CancellationToken,
+        report: impl Fn(crate::restore::Progress) + Send + Sync,
+    ) -> Result<crate::restore::Progress> {
+        if self.engine() != Engine::Mysql {
+            return Err(dataset::invalid("仅支持 MySQL 整库导入"));
+        }
+        let seconds = self.config.timeout_seconds;
+        let work = async {
+            let mut driver = limited(
+                cancel,
+                seconds,
+                Driver::connect(
+                    &self.config,
+                    if create { "" } else { database },
+                    &self.password,
+                ),
+            )
+            .await?;
+            crate::restore::run(&mut driver, path, database, create, cancel, seconds, report).await
+        };
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(AppError::disconnected()),
+            _ = cancel.cancelled() => Err(AppError::cancelled()),
+            result = work => result.map_err(|error| error.redact(&self.password)),
+        }
+    }
+
     pub async fn export(
         &self,
         target: &ExportTarget,

@@ -812,6 +812,12 @@ pub async fn table_ddl(driver: &mut Driver, engine: Engine, table: &Relation) ->
     String::from_utf8(output).map_err(file_error)
 }
 
+pub(crate) const SQL_HEADER: &str = "-- DataPilot SQL export: table definitions and data.";
+
+pub(crate) const MYSQL_START: &str = "SET NAMES utf8mb4;\nSET @datapilot_fk = @@FOREIGN_KEY_CHECKS, @datapilot_mode = @@SQL_MODE, @datapilot_zone = @@time_zone;\nSET FOREIGN_KEY_CHECKS = 0;\nSET time_zone = '+00:00';\nSET SQL_MODE = CONCAT_WS(',', NULLIF(@@SQL_MODE, ''), 'NO_AUTO_VALUE_ON_ZERO');";
+
+pub(crate) const MYSQL_END: &str = "\nSET FOREIGN_KEY_CHECKS = @datapilot_fk;\nSET SQL_MODE = @datapilot_mode;\nSET time_zone = @datapilot_zone;";
+
 pub async fn write_sql(
     driver: &mut Driver,
     engine: Engine,
@@ -821,10 +827,7 @@ pub async fn write_sql(
 ) -> Result<ExportResult> {
     target.validate(engine)?;
     let mut writer = output_file(destination, FileMode::Replace)?;
-    line(
-        &mut writer,
-        "-- DataPilot SQL export: table definitions and data.",
-    )?;
+    line(&mut writer, SQL_HEADER)?;
     match engine {
         Engine::Mysql => {
             driver
@@ -839,7 +842,7 @@ pub async fn write_sql(
             driver
                 .execute_fixed("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
                 .await?;
-            line(&mut writer, "SET NAMES utf8mb4;\nSET @datapilot_fk = @@FOREIGN_KEY_CHECKS, @datapilot_mode = @@SQL_MODE, @datapilot_zone = @@time_zone;\nSET FOREIGN_KEY_CHECKS = 0;\nSET time_zone = '+00:00';\nSET SQL_MODE = CONCAT_WS(',', NULLIF(@@SQL_MODE, ''), 'NO_AUTO_VALUE_ON_ZERO');")?;
+            line(&mut writer, MYSQL_START)?;
             if target.table.is_none() {
                 let db = ident(engine, &target.database);
                 line(&mut writer, &format!("CREATE DATABASE IF NOT EXISTS {db};"))?;
@@ -946,7 +949,7 @@ pub async fn write_sql(
     match engine {
         Engine::Mysql => {
             driver.execute_fixed("COMMIT").await?;
-            line(&mut writer, "\nSET FOREIGN_KEY_CHECKS = @datapilot_fk;\nSET SQL_MODE = @datapilot_mode;\nSET time_zone = @datapilot_zone;")?;
+            line(&mut writer, MYSQL_END)?;
         }
         Engine::Postgres => {
             driver.execute_fixed("COMMIT").await?;

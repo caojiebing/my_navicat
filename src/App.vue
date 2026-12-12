@@ -19,6 +19,14 @@ import WorkspaceContent from './components/WorkspaceContent.vue'
 import ExportDatabaseDialog from './components/ExportDatabaseDialog.vue'
 import { runningBackup, tick } from './backup'
 
+const RestoreDatabaseDialog = defineAsyncComponent(() => import('./components/RestoreDatabaseDialog.vue'))
+const restoreTarget = ref<{ profile: Profile; database?: string }>()
+const restoring = ref(false)
+async function refreshRestore(profile: Profile, database: string) {
+  if (store.states[profile.id] !== 'online') return
+  await store.refresh(store.connection(profile))
+  await revealTables(profile.id, database, null)
+}
 const writingImport = ref(false)
 const BackupTools = defineAsyncComponent(() => import('./components/BackupTools.vue'))
 const backupTools = ref(false)
@@ -502,6 +510,8 @@ function nodeContext(node: CatalogNode, x: number, y: number) {
       { label: '复制连接', icon: 'Copy', action: () => run(() => store.copyProfile(profile.id)) },
       { label: '移除连接', icon: 'Trash2', disabled: state === 'connecting', danger: true, action: () => { prompt.value = { type: 'remove', profile } } },
       divider,
+      ...(profile.engine === 'mysql' ? [{ label: '导入数据库', icon: 'Upload', disabled: state !== 'online',
+        action: () => { restoreTarget.value = { profile } } }] : []),
       { label: '刷新数据库', icon: 'RefreshCw', shortcut: 'F5', disabled: state !== 'online', action: () => refresh(node) },
     ] }
     return
@@ -533,6 +543,10 @@ function nodeContext(node: CatalogNode, x: number, y: number) {
       icon: 'Star', disabled: savingFavorites.value, action: () => void toggleFavorite(favorite),
     }] : []),
     ...(node.level === 'database' ? [{ label: '新建查询', icon: 'Terminal', action: () => newQuery(node) }] : []),
+    ...(node.level === 'database' && profile?.engine === 'mysql' ? [{
+      label: '导入数据库', icon: 'Upload', disabled: !online,
+      action: () => { restoreTarget.value = { profile, database: node.database } },
+    }] : []),
     ...exportMenu,
     { label: '复制名称', icon: 'Copy', action: () => copy(node.label) },
     { label: '刷新', icon: 'RefreshCw', shortcut: 'F5', disabled: !profile || store.states[profile.id] !== 'online', action: () => refresh(node) },
@@ -734,9 +748,9 @@ onMounted(() => {
   if (desktop.available()) {
     try {
       void getCurrentWindow().onCloseRequested(async event => {
-        if (copying.value || writingImport.value || runningBackup.value) {
+        if (restoring.value || copying.value || writingImport.value || runningBackup.value) {
           event.preventDefault()
-          alert.value = { kind: 'validation', message: '请等待复制、导入或备份完成后退出。' }
+          alert.value = { kind: 'validation', message: '请等待复制、导入、还原或备份完成后退出。' }
           return
         }
         await store.flushLibrary()
@@ -867,6 +881,8 @@ onBeforeUnmount(() => {
     <QueryDesigner v-if="objectTool === '图形化查询'" :initial="activeQuery?.profileId || contextNode?.profileId" :database="activeQuery?.database || contextNode?.database" @close="objectTool = ''" />
     <DatabaseTools v-else-if="databaseTools.includes(objectTool)" :mode="objectTool" :initial="activeQuery?.profileId || contextNode?.profileId" :database="activeQuery?.database || contextNode?.database" @close="objectTool = ''" />
     <ObjectTools v-else-if="objectTool" :mode="objectTool" :initial="contextNode?.profileId" :database="contextNode?.database" @close="objectTool = ''" />
+    <RestoreDatabaseDialog v-if="restoreTarget" v-bind="restoreTarget" @busy="restoring = $event"
+      @refresh="refreshRestore" @close="restoreTarget = undefined" />
     <DataTransfer v-if="transfer" @writing="writingImport = $event" :mode="transfer" :initial="contextNode?.profileId" :database="contextNode?.database" @close="transfer = ''" />
     <ActionMenu v-if="menu" :key="menu.id" :x="menu.x" :y="menu.y" :items="menu.items" @close="menu = undefined" />
     <ConnectionDialog v-if="connectionForm" :engine="connectionForm.engine" :profile="connectionForm.profile"

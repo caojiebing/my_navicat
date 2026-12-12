@@ -11,6 +11,7 @@ mod metadata;
 mod model;
 mod query;
 mod query_library;
+mod restore;
 mod row_edit;
 mod row_sql;
 mod session;
@@ -33,6 +34,7 @@ use store::{password, Store};
 
 struct Workspace {
     folder: PathBuf,
+    restore_files: Mutex<std::collections::HashMap<String, (Uuid, PathBuf)>>,
     copies: Mutex<std::collections::HashMap<String, serde_json::Value>>,
     csv: Mutex<std::collections::HashMap<Uuid, std::sync::Arc<Mutex<std::fs::File>>>>,
     store: Mutex<Store>,
@@ -400,13 +402,52 @@ async fn delete_table_row(
 }
 
 #[tauri::command]
-async fn open_sql_file(window: WebviewWindow) -> Result<Option<String>> {
+async fn pick_restore_file(
+    window: WebviewWindow,
+    state: State<'_, Workspace>,
+) -> Result<Option<(Uuid, String)>> {
+    let Some(path) = pick_sql(&window).await? else {
+        return Ok(None);
+    };
+    let token = Uuid::new_v4();
+    let name = path.to_string_lossy().into_owned();
+    lock(&state.restore_files).insert(window.label().into(), (token, path));
+    Ok(Some((token, name)))
+}
+
+#[tauri::command]
+async fn restore_database(
+    window: WebviewWindow,
+    state: State<'_, Workspace>,
+    id: Uuid,
+    request_id: Uuid,
+    token: Uuid,
+    database: String,
+    create: bool,
+    progress: tauri::ipc::Channel<restore::Progress>,
+) -> Result<restore::Progress> {
+    let path = lock(&state.restore_files)
+        .get(window.label())
+        .filter(|(key, _)| *key == token)
+        .map(|(_, path)| path.clone())
+        .ok_or_else(|| dataset::invalid("请重新选择 SQL 文件"))?;
+    let task = state.tasks.start(request_id)?;
+    state
+        .sessions
+        .ready(id)?
+        .restore(&path, &database, create, &task.cancel, |update| {
+            let _ = progress.send(update);
+        })
+        .await
+}
+
+async fn pick_sql(window: &WebviewWindow) -> Result<Option<PathBuf>> {
     let (send, receive) = tokio::sync::oneshot::channel();
     window
         .app_handle()
         .dialog()
         .file()
-        .set_parent(&window)
+        .set_parent(window)
         .set_title("打开 SQL 文件")
         .add_filter("SQL 脚本", &["sql"])
         .pick_file(move |path| {
@@ -419,6 +460,15 @@ async fn open_sql_file(window: WebviewWindow) -> Result<Option<String>> {
     let path = file
         .into_path()
         .map_err(|error| storage(error.to_string()))?;
+    Ok(Some(path))
+}
+
+#[tauri::command]
+async fn open_sql_file(window: WebviewWindow) -> Result<Option<String>> {
+    let Some(path) = pick_sql(&window).await? else {
+        return Ok(None);
+    };
+    let storage = |message| model::AppError::new(model::ErrorKind::Storage, message);
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .map_err(|error| storage(error.to_string()))?
@@ -764,6 +814,7 @@ fn main() {
                 .map_err(|error| std::io::Error::other(error.message))?;
             app.manage(Workspace {
                 folder,
+                restore_files: Mutex::default(),
                 copies: Mutex::default(),
                 csv: Mutex::default(),
                 store: Mutex::new(store),
@@ -813,6 +864,8 @@ fn main() {
             save_diagram,
             save_sql_file,
             open_sql_file,
+            pick_restore_file,
+            restore_database,
             scheduled_backup,
             export_sql,
         ])

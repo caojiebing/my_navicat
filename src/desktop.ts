@@ -1,6 +1,14 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import type { CatalogRequest, Draft, ExportProgress, ExportResult, ExportTarget, Field, GridOptions, IndexColumn, Profile, QueryObject, QueryResult, Relation, RowEdit, Settings, TableInfo, TablePage } from './model'
 
+export interface RestoreProgress {
+  checking: boolean
+  percent: number
+  tables: number
+  rows: number
+  table: string
+}
+
 interface Bootstrap {
   profiles: Profile[]
   settings: Settings
@@ -36,6 +44,10 @@ export const desktop = {
     call<TablePage>('load_table_page', { id, table, page, size, options }),
   scheduledBackup: (id: string, database: string, requestId: string) =>
     call<ExportResult>('scheduled_backup', { id, database, requestId }),
+  pickRestoreFile: () => call<[string, string] | null>('pick_restore_file'),
+  restoreDatabase: (id: string, requestId: string, token: string, database: string, create: boolean,
+    onProgress: (update: RestoreProgress) => void) =>
+    call<RestoreProgress>('restore_database', { id, requestId, token, database, create, progress: new Channel(onProgress) }),
   exportSql: (id: string, requestId: string, target: ExportTarget, onProgress?: (update: ExportProgress) => void) =>
     call<ExportResult | null>('export_sql', { id, requestId, target, progress: onProgress ? new Channel(onProgress) : undefined }),
   inspect: (id: string, table: Relation, kind: string) =>
