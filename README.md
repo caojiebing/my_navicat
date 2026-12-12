@@ -1,17 +1,35 @@
 # DataPilot
 
-适用于 Windows x64 的数据库桌面客户端。0.14.0 支持 MySQL、Microsoft SQL Server 和 PostgreSQL 的连接、对象导航、SQL 查询与联想、表结构、表数据查看与编辑，以及 SQL 和 CSV 导出。
+DataPilot 是一款**免费、开源**的数据库桌面客户端，支持 MySQL、Microsoft SQL Server 和 PostgreSQL。可以浏览数据库对象、编写 SQL、编辑表数据、跨库复制表和导入导出数据。
+
+项目采用 [MIT 许可证](LICENSE)，允许个人和商业使用、修改及分发。分发时请保留版权与许可声明。
+
+## 下载
+
+| 平台 | 下载 | 使用说明 |
+| --- | --- | --- |
+| Windows x64 安装版（推荐） | [下载 EXE · 287.5 MiB](https://github.com/caojiebing/my_navicat/releases/download/v0.15.0/DataPilot_0.15.0_x64-setup.exe) | 内置 WebView2 离线运行时 |
+| Windows x64 便携版 | [下载 ZIP · 5.95 MiB](https://github.com/caojiebing/my_navicat/releases/download/v0.15.0/DataPilot_0.15.0_x64-portable.zip) | 解压即用，需已安装 WebView2 |
+| iOS（iPhone / iPad） | 暂未发布 | 当前没有可安装的 iOS 版本 |
+
+以上链接直接下载 GitHub Releases 中的 **v0.15.0**。Windows 程序尚未进行代码签名，可在[版本发布页](https://github.com/caojiebing/my_navicat/releases/tag/v0.15.0)核对 SHA-256 校验值。
 
 ## 使用
 
-- 安装版运行 `artifacts/DataPilot_0.14.0_x64-setup.exe`，内置 WebView2 离线安装程序。
-- 便携版解压 `artifacts/DataPilot_0.14.0_x64-portable.zip` 后双击 `DataPilot.exe`。保留同目录的 `DataPilot.portable`，配置将写入 `DataPilot.data`。便携版升级时先退出程序，替换 `DataPilot.exe` 并保留原数据目录。
+- 安装版双击下载的 EXE，按向导完成安装。
+- 便携版解压 ZIP 后双击 `DataPilot.exe`。保留同目录的 `DataPilot.portable`，配置将写入 `DataPilot.data`。便携版升级时先退出程序，替换 `DataPilot.exe` 并保留原数据目录。
 - 单独复制 `DataPilot.exe` 时，会使用当前 Windows 用户的应用数据目录。便携版需要电脑已有 WebView2 Runtime，缺失时可通过安装版补装。
 - 已保存的密码由当前 Windows 用户的凭据管理器保管。复制工作区到其他电脑或用户目录后，需要重新输入密码。
 - PostgreSQL 和 SQL Server 新建连接默认验证证书和主机名，MySQL 沿用默认关闭 TLS 的设置。使用私有 CA 时，可在连接设置中填写 CA 证书路径。
 - SQL Server 连接可显式选择「加密并信任服务器证书」。此模式加密传输并跳过服务端身份校验，仅用于已确认可信的服务器。
 
-### 0.14.0 工作区
+### 0.15.0 工作区
+
+- 右键查询标签选择分组、分屏或打开独立副本。拖动分隔条调整比例，双击恢复均分。独立副本使用 Ctrl+S 另存为 SQL。
+- 在「编辑 → SQL 编辑器设置」选择关键字大小写、缩进和执行快捷键。默认 Ctrl+Enter 执行当前，Ctrl+Shift+Enter 执行全部，可切换为 F8 和 Shift+F8。
+- 右键列头固定、隐藏、恢复列，循环切换行高或高亮负数、NULL、空字符串。右键单元格导出当前网格的可见列和已加载行。完整结果请使用原有完整 CSV 导出。
+- 「工具 → 导入 CSV / Excel / JSON」支持 UTF-8 JSON 对象数组。读取后可保存字段映射，下次相同目标和源列顺序会自动恢复。
+- 「文件 → 连接配置导入导出」可迁移无密码配置。文件含主机名和用户名，请妥善保管。导入后核对 TLS、证书和 SSH 设置。
 
 - ER 图底部可调整缩放、自动排列、保存布局和导出 SVG。会话与锁等待支持 5、15、30、60 秒刷新。
 - 在数据库结构比对中选择「比对索引与约束」，核对新增 SQL 后可送到目标库编辑器。
@@ -44,6 +62,7 @@
 - 输入 `SEL` 可选查询数据、条件查询、统计或 JOIN 模板。`FROM` / `JOIN` 后推荐当前数据库的表和视图，表名或别名加 `.` 后推荐字段。数据库下拉切换后会读取对应库的元数据。用方向键选择，Enter 或 Tab 插入，Esc 关闭。可用灯泡按钮或 `Ctrl+Space` 手动打开联想。
 - 每次执行使用所选数据库的新会话。临时表和未完成事务在本次脚本范围内使用。每个结果集最多预览 1000 行，脚本会继续处理后续语句和结果集。
 - **导入** 将 UTF-8 或带 BOM 的 UTF-16 SQL 文件载入查询页，检查目标库与脚本后手动执行。文件上限为 8 MiB。
+- **导入数据库** 右键在线 MySQL 连接或数据库，选择 DataPilot「导出数据库」生成的可信 SQL 文件。建议勾选「新建数据库」并填写新库名，确认目标后点击「开始导入」。同名表会阻止写入，停止或失败后请核对已创建的表和数据。整库文件不受编辑器 8 MiB 限制。
 - **备份** 导出所选数据库的用户表结构和数据为 SQL 文件。**导出** 使用当前对象或提示选择数据库。
 - 右键表可查看字段定义和主键。单击行号选择记录，点击垃圾桶并确认后按主键删除。无主键、主键无法完整定位记录或不支持事务的表限制删除。
 - 点新增或编辑图标打开记录表单。新增时每列可选数据库默认值、输入值或 NULL。编辑使用原主键及修改字段的原值定位，发现变更时请刷新后重试。自动生成列、二进制列及截断值等可在 SQL 查询页处理。
